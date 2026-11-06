@@ -30,7 +30,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { callSocket, OvnfsError, socketFeatures } from "../ovnfs/client";
 import { forgetDaemon, startDaemon } from "../ovnfs/daemon";
 import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceStart } from "./isolation-runner";
@@ -123,14 +123,16 @@ async function releaseCheckoutRecord(dir: string, command: string, checkout: str
 
 /**
  * Remove the ovnfs checkouts a task-isolation dir records and report whether it
- * recorded one. Throws when a checkout cannot be removed (the record then stays
- * for a later retry); `omp worktree clear` calls this before deleting the dir.
+ * recorded one. Throws when a checkout cannot be removed or the record exists but
+ * cannot be read (the record then stays for a later retry); `omp worktree clear`
+ * calls this before deleting the dir.
  */
 export async function releaseOvnfsCheckout(dir: string): Promise<boolean> {
 	let record: CheckoutRecord;
 	try {
 		record = (await Bun.file(path.join(dir, OVNFS_CHECKOUT_FILE)).json()) as CheckoutRecord;
-	} catch {
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
 		return false;
 	}
 	if (record.start) await removeCheckout(record.command, record.start);
@@ -209,8 +211,8 @@ class OvnfsWorkspace implements IsolationWorkspace {
 	}
 
 	/** The checkout stays where it is; its record leaves the deterministic slot so a later run with this id keeps it. */
-	async retain(): Promise<RetainedWorkspace> {
-		this.baseDir = (await vacateIsolationSlot(this.baseDir)) ?? this.baseDir;
+	async retain(assertOwnership?: () => void): Promise<RetainedWorkspace> {
+		this.baseDir = (await vacateIsolationSlot(this.baseDir, assertOwnership)) ?? this.baseDir;
 		return { dir: this.dir, baseDir: this.baseDir, sidecarOk: true };
 	}
 
