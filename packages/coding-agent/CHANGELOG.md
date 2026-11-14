@@ -24,6 +24,7 @@ These entries describe local customisations carried on top of upstream 18.20.0; 
 - Workspace-lifecycle plugin gates and lease inventory now include nested worker-owned isolated tasks; a dead worker holds its workspace rather than silently losing ownership. Each extension's `ctx.workspaceLifecycle` is bound to that extension, so a gate the same extension registers on main and in worker threads runs once per release; a gate from an extension only a worker loaded still runs, and another thread's registration takes over when the running one unsubscribes or its worker exits
 - Isolated workspaces remain protected when their lease changes during release gates or persistence, and reused workspace slots keep the newest ownership record
 - ovnfs lifecycle leases retain the separate ownership record path and report failed checkout cleanup as a hold; an ovnfs checkout record that exists but cannot be read is kept (moved aside with the slot, or left for `omp worktree clear`) instead of being treated as absent
+- Fixed an auto-prewalk arm that drops the eager todo reminder delivering pending tool-roster, `xd://`, eval-prelude, session-agent and skill notices after the user's task instead of before it
 
 ## [18.20.0] - 2026-11-12
 
