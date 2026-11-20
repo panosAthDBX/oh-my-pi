@@ -29,6 +29,7 @@ type WorkspaceProtocol = {
 	update: RpcMethod<[agentId: string, generation: string, patch: Partial<WorkspaceLease>], void>;
 	runFinished: RpcMethod<[agentId: string, generation: string], void>;
 	runGates: RpcMethod<[agentId: string, generation: string], string | undefined>;
+	runReleaseGates: RpcMethod<[lease: WorkspaceLease, reason: string], string | undefined>;
 };
 
 /** All lease mutations and plugin gates run on main, including nested worker spawns. */
@@ -76,6 +77,9 @@ class RemoteWorkspaceLifecycle implements WorkspaceLifecycleServiceApi {
 	}
 	runGates(agentId: string, generation: string): Promise<string | undefined> {
 		return this.remote.call("runGates", agentId, generation);
+	}
+	runReleaseGates(lease: WorkspaceLease, reason: string): Promise<string | undefined> {
+		return this.remote.call("runReleaseGates", lease, reason);
 	}
 }
 
@@ -131,6 +135,7 @@ export const workspaceLifecycleThreadService: ThreadService = {
 			update: (service, id, generation, patch) => service.update(id, generation, patch),
 			runFinished: (service, id, generation) => service.runFinished(id, generation),
 			runGates: (service, id, generation) => service.runGates(id, generation),
+			runReleaseGates: (service, lease, reason) => service.runReleaseGates(lease, reason),
 		};
 		peer.link.exportClass(
 			KIND,

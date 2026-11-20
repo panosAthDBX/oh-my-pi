@@ -317,6 +317,22 @@ export class WorkspaceLifecycleService implements WorkspaceLifecycleHost {
 		return undefined;
 	}
 
+	/**
+	 * Run every active gate for a workspace no lease tracks (a session-owned worktree at exit). Returns the
+	 * hold reason, or undefined when all gates pass (or none are registered).
+	 */
+	async runReleaseGates(lease: WorkspaceLease, reason: string): Promise<string | undefined> {
+		for (const gate of this.#activeGates()) {
+			try {
+				const verdict = await gate(structuredClone(lease), { trigger: "lifecycle", reason });
+				if (!verdict.ok) return verdict.hold || "release gate hold";
+			} catch (error) {
+				return `release gate failed: ${errorMessage(error)}`;
+			}
+		}
+		return undefined;
+	}
+
 	#current(agentId: string, generation: string): LeaseEntry | undefined {
 		const entry = this.#leases.get(agentId);
 		return entry?.lease.generation === generation ? entry : undefined;

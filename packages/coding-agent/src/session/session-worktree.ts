@@ -3,10 +3,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, pathIsWithin, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { WORKSPACE_RELEASE_BOUND_MS } from "../registry/agent-lifecycle";
 import { cfgWorktreeCleanSource, type cfgWorktreeOnExit } from "../task/settings";
+import { getWorkspaceLifecycleService, type WorkspaceLease } from "../task/workspace-lifecycle";
 import { formatIsolationBackend } from "../task/worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import { creationBackend, worktreeBackend, worktreeOrigin } from "../worktree/worktrees";
@@ -240,19 +242,78 @@ export async function planWorktreeExit(
 }
 
 /**
+ * Why the workspace lifecycle keeps `wt` at exit, under every `worktree.onExit` policy including `force`:
+ * an unreleased isolated task workspace forked from it still needs its git metadata, or a registered
+ * release gate did not preserve and verify it before `bound` (the workspace release bound, shared by every
+ * worktree of one exit; a gate still running then never leads to removal). Undefined when removal may proceed.
+ */
+async function exitRemovalHold(
+	wt: SessionWorktree,
+	present: boolean,
+	reason: string,
+	bound: AbortSignal,
+): Promise<string | undefined> {
+	const lifecycle = getWorkspaceLifecycleService();
+	const dependent = lifecycle
+		.list()
+		.find(lease => lease.state !== "released" && pathIsWithin(wt.path, lease.repoRoot));
+	if (dependent) {
+		const why = dependent.holdReason ? `: ${dependent.holdReason}` : "";
+		return `isolated task workspace ${dependent.agentId} is ${dependent.state}${why}`;
+	}
+	// A vanished worktree holds nothing a gate could preserve.
+	if (!present) return undefined;
+	const lease: WorkspaceLease = {
+		agentId: `session-worktree:${wt.branch}`,
+		generation: Snowflake.next(),
+		ownerPid: process.pid,
+		keepAlive: false,
+		state: "releasing",
+		repoRoot: vcs.git(wt.sourceCwd)?.primaryRoot() ?? wt.sourceCwd,
+		workspaceDir: wt.path,
+		baseDir: wt.path,
+		backend: wt.ovnfs ? "ovnfs" : "git-worktree",
+		baseline: {
+			commit: wt.baseCommit,
+			source: wt.keptChanges ? "working-tree" : "explicit-commit",
+			nested: "source-working-copy",
+		},
+	};
+	try {
+		return await untilAborted(bound, () => lifecycle.runReleaseGates(lease, reason));
+	} catch {
+		// `runReleaseGates` reports gate failures as holds; only the bound rejects.
+		return `release gates did not finish within ${WORKSPACE_RELEASE_BOUND_MS / 1000}s`;
+	}
+}
+
+/**
  * Removes the planned worktrees in order, keeping any with an `approvedFingerprint`
- * that changed at all since removal was decided or approved. Returns one message
- * per kept or failed worktree, plus a resume note when the worktree holding the
- * process cwd is removed.
+ * that changed at all since removal was decided or approved, and any the workspace
+ * lifecycle holds (`force` included). Returns one message per kept or failed
+ * worktree, plus a resume note when the worktree holding the process cwd is removed.
  */
 export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Promise<string[]> {
 	const messages: string[] = [];
+	const bound = AbortSignal.timeout(WORKSPACE_RELEASE_BOUND_MS);
 	for (const { worktree, approvedFingerprint } of plan) {
 		try {
 			const { state, fingerprint, present } = await snapshotSessionWorktree(worktree);
 			// A vanished worktree holds nothing to lose; `state.moved` still guards the branch.
 			if (present && approvedFingerprint !== undefined && fingerprint !== approvedFingerprint) {
 				messages.push(`Kept worktree ${shortenPath(worktree.path)}: it changed while the session was closing.`);
+				continue;
+			}
+			const reason = approvedFingerprint === undefined ? "worktree.onExit=force" : "worktree.onExit removal";
+			const hold = await exitRemovalHold(worktree, present, reason, bound);
+			if (hold) {
+				logger.warn("session worktree kept by workspace lifecycle", { path: worktree.path, hold });
+				messages.push(`Kept worktree ${shortenPath(worktree.path)}: workspace release held: ${hold}.`);
+				continue;
+			}
+			// Gates preserved the worktree as it was; anything written since would be lost unpreserved.
+			if (present && (await snapshotSessionWorktree(worktree)).fingerprint !== fingerprint) {
+				messages.push(`Kept worktree ${shortenPath(worktree.path)}: it changed while its release gates ran.`);
 				continue;
 			}
 			// Git cannot open the source repo while our cwd is the deleted worktree.

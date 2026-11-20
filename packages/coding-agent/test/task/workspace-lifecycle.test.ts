@@ -172,7 +172,8 @@ async function spawn(id: string, opts: SpawnOptions = {}): Promise<SingleResult>
 			keepAlive,
 		},
 		context: await prepareIsolationContext(repo),
-		openWorkspace: nativeWorkspace(undefined),
+		// Production config: `isolation.backend: apfs` (never `auto`, which picks ovnfs when found).
+		openWorkspace: nativeWorkspace(worktreeModule.parseIsolationBackend("apfs")),
 		agentId: id,
 		mergeMode: "patch",
 		artifactsDir,
@@ -245,6 +246,7 @@ describe("workspace lifecycle host companion", () => {
 		});
 		expect(seen).toEqual({ head: firstCommit, a: "one\n", untracked: false, ignored: true });
 		const l = lease("BaselineExact");
+		expect(l.backend).toBe("apfs");
 		expect(l.baseline).toEqual({
 			commit: firstCommit,
 			requested: firstCommit.slice(0, 10),
