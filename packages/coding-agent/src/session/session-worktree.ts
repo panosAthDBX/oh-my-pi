@@ -258,25 +258,32 @@ function sessionWorktreeLease(wt: SessionWorktree): Omit<WorkspaceLease, "genera
 	};
 }
 
+/** Where an exit hold for `wt` is recorded: the source repository's git dir, never inside `wt`. */
+function exitHoldDir(wt: SessionWorktree): string | undefined {
+	const common = vcs.git(wt.sourceCwd)?.info().commonDir;
+	return common ? path.join(common, "omp-session-worktrees", path.basename(wt.path)) : undefined;
+}
+
 /**
- * Persist an exit hold as a `held` workspace lease, written outside the worktree in the source
- * repository's git dir (`<common dir>/omp-session-worktrees/<name>/.omp-workspace-lease.json`), so the
- * reason survives a restart. Returns the sidecar path once written.
+ * Persist an exit hold as a `held` workspace lease in {@link exitHoldDir}
+ * (`<common dir>/omp-session-worktrees/<name>/.omp-workspace-lease.json`), so the reason survives
+ * a restart. Returns the sidecar path once this hold's record is written.
  */
 async function recordExitHold(wt: SessionWorktree, holdReason: string): Promise<string | undefined> {
-	const common = vcs.git(wt.sourceCwd)?.info().commonDir;
-	if (!common) return undefined;
-	const lease = {
-		...sessionWorktreeLease(wt),
-		baseDir: path.join(common, "omp-session-worktrees", path.basename(wt.path)),
-	};
+	const baseDir = exitHoldDir(wt);
+	if (!baseDir) return undefined;
+	const lease = { ...sessionWorktreeLease(wt), baseDir };
 	await fs.mkdir(lease.baseDir, { recursive: true });
 	const lifecycle = getWorkspaceLifecycleService();
 	const generation = lifecycle.register(lease, async () => {});
 	lifecycle.update(lease.agentId, generation, { state: "held", holdReason });
 	await lifecycle.whenSettled(lease.agentId, generation);
 	const sidecar = path.join(lease.baseDir, WORKSPACE_LEASE_FILE);
-	return (await Bun.file(sidecar).exists()) ? sidecar : undefined;
+	// A failed write is only logged by the lease store; an older record must not pass for this one.
+	const written = await Bun.file(sidecar)
+		.json()
+		.catch(() => undefined);
+	return written?.generation === generation ? sidecar : undefined;
 }
 
 /**
@@ -359,6 +366,9 @@ export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Pr
 			const holdsCwd = !rel.startsWith("..") && !path.isAbsolute(rel);
 			if (holdsCwd) process.chdir(worktree.sourceCwd);
 			await removeSessionWorktree(worktree, state.moved);
+			// The worktree is gone: an earlier hold record for its path no longer describes anything.
+			const heldDir = exitHoldDir(worktree);
+			if (heldDir) await fs.rm(heldDir, { recursive: true, force: true });
 			if (holdsCwd) {
 				const commits = state.moved ? `; its commits are on branch ${worktree.branch}` : "";
 				messages.push(

@@ -458,6 +458,8 @@ describe("session worktree helpers (real git)", () => {
 		service.update(agentId, generation, { state: "released" });
 		expect(await removeExitWorktrees(plan)).toEqual([]);
 		expect(await exists(wt.path)).toBe(false);
+		// The removed worktree's earlier hold record goes with it.
+		expect(await exists(path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path)))).toBe(false);
 	});
 });
 
