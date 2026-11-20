@@ -425,12 +425,13 @@ describe("session worktree helpers (real git)", () => {
 	it("keeps every worktree once a release gate outlasts the exit's workspace release bound", async () => {
 		const older = await create();
 		const newer = await create(true, "wt/test-session-2");
-		const timeout = AbortSignal.timeout.bind(AbortSignal);
-		// The real 60 s bound, shortened: the hung gate and the abort path stay real.
-		const bound = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => timeout(50));
+		const controller = new AbortController();
+		// Keep setup speed out of the assertion: abort only after the first hung gate starts.
+		const bound = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => controller.signal);
 		let started = 0;
 		const unregister = getWorkspaceLifecycleHost().registerReleaseGate(() => {
 			started++;
+			queueMicrotask(() => controller.abort());
 			return Promise.withResolvers<never>().promise;
 		});
 		try {
