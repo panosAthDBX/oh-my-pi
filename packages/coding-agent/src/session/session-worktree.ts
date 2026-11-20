@@ -332,12 +332,23 @@ async function exitRemovalHold(
 export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Promise<string[]> {
 	const messages: string[] = [];
 	const bound = AbortSignal.timeout(WORKSPACE_RELEASE_BOUND_MS);
+	/** Persist why `wt` stays; returns the message suffix naming the record, or saying there is none. */
+	const keep = async (wt: SessionWorktree, hold: string): Promise<string> => {
+		const recorded = await recordExitHold(wt, hold).catch((error: unknown) => {
+			logger.warn("session worktree hold not persisted", { path: wt.path, error: String(error) });
+			return undefined;
+		});
+		logger.warn("session worktree kept", { path: wt.path, hold, recorded });
+		return recorded ? ` (recorded in ${shortenPath(recorded)})` : " (hold not persisted)";
+	};
 	for (const { worktree, approvedFingerprint } of plan) {
 		try {
 			const { state, fingerprint, present } = await snapshotSessionWorktree(worktree);
 			// A vanished worktree holds nothing to lose; `state.moved` still guards the branch.
 			if (present && approvedFingerprint !== undefined && fingerprint !== approvedFingerprint) {
-				messages.push(`Kept worktree ${shortenPath(worktree.path)}: it changed while the session was closing.`);
+				const hold = "it changed while the session was closing";
+				await keep(worktree, hold);
+				messages.push(`Kept worktree ${shortenPath(worktree.path)}: ${hold}.`);
 				continue;
 			}
 			const reason = approvedFingerprint === undefined ? "worktree.onExit=force" : "worktree.onExit removal";
@@ -352,12 +363,7 @@ export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Pr
 				hold = "it changed while its release gates ran";
 			}
 			if (hold) {
-				const recorded = await recordExitHold(worktree, hold).catch((error: unknown) => {
-					logger.warn("session worktree hold not persisted", { path: worktree.path, error: String(error) });
-					return undefined;
-				});
-				logger.warn("session worktree kept by workspace lifecycle", { path: worktree.path, hold, recorded });
-				const where = recorded ? ` (recorded in ${shortenPath(recorded)})` : "";
+				const where = await keep(worktree, hold);
 				messages.push(`Kept worktree ${shortenPath(worktree.path)}: workspace release held: ${hold}${where}.`);
 				continue;
 			}
@@ -366,7 +372,11 @@ export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Pr
 			const holdsCwd = !rel.startsWith("..") && !path.isAbsolute(rel);
 			if (holdsCwd) process.chdir(worktree.sourceCwd);
 			await removeSessionWorktree(worktree, state.moved);
-			// The worktree is gone: an earlier hold record for its path no longer describes anything.
+			// The worktree is gone: an earlier hold for it, in memory and on disk, no longer describes anything.
+			const lifecycle = getWorkspaceLifecycleService();
+			const agentId = sessionWorktreeLease(worktree).agentId;
+			const earlier = lifecycle.list().find(l => l.agentId === agentId && l.workspaceDir === worktree.path);
+			if (earlier) lifecycle.update(agentId, earlier.generation, { state: "released" });
 			const heldDir = exitHoldDir(worktree);
 			if (heldDir) await fs.rm(heldDir, { recursive: true, force: true });
 			if (holdsCwd) {
@@ -376,7 +386,10 @@ export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Pr
 				);
 			}
 		} catch (err) {
-			messages.push(err instanceof Error ? err.message : String(err));
+			const message = err instanceof Error ? err.message : String(err);
+			// Upstream's message stays; a worktree still on disk also gets a durable record of why it stayed.
+			if (await fs.stat(worktree.path).catch(() => undefined)) await keep(worktree, message);
+			messages.push(message);
 		}
 	}
 	return messages;

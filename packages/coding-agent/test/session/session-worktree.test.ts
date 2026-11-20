@@ -29,6 +29,7 @@ import {
 	type WorkspaceLease,
 } from "../../src/task/workspace-lifecycle";
 import type { SessionWorktree } from "../../src/worktree/backend";
+import { gitWorktree } from "../../src/worktree/git";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 const clean: SessionWorktreeState = { dirty: false, moved: false, offBranch: false };
@@ -255,6 +256,31 @@ describe("session worktree helpers (real git)", () => {
 		expect(messages).toHaveLength(1);
 		expect(messages[0]).toContain("changed while the session was closing");
 		expect(await Bun.file(path.join(wt.path, "late.txt")).text()).toBe("written during teardown\n");
+		const record = path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path), WORKSPACE_LEASE_FILE);
+		expect(await Bun.file(record).json()).toMatchObject({
+			state: "held",
+			holdReason: "it changed while the session was closing",
+		});
+	});
+
+	it("keeps upstream's error and records a durable hold when inspecting the worktree fails at removal", async () => {
+		const wt = await create();
+		const plan = await planWorktreeExit(
+			[wt],
+			"force",
+			async () => true,
+			() => {},
+		);
+		const inspect = vi.spyOn(gitWorktree, "inspect").mockRejectedValue(new Error("worktree inspect failed"));
+		try {
+			expect(await removeExitWorktrees(plan)).toEqual(["worktree inspect failed"]);
+		} finally {
+			inspect.mockRestore();
+		}
+		expect(await exists(wt.path)).toBe(true);
+		const record = path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path), WORKSPACE_LEASE_FILE);
+		expect(await Bun.file(record).json()).toMatchObject({ state: "held", holdReason: "worktree inspect failed" });
+		expect(await exists(path.join(wt.path, WORKSPACE_LEASE_FILE))).toBe(false);
 	});
 
 	it("keeps a confirmed dirty worktree that got more uncommitted edits after the prompt", async () => {
@@ -458,7 +484,8 @@ describe("session worktree helpers (real git)", () => {
 		service.update(agentId, generation, { state: "released" });
 		expect(await removeExitWorktrees(plan)).toEqual([]);
 		expect(await exists(wt.path)).toBe(false);
-		// The removed worktree's earlier hold record goes with it.
+		// The removed worktree's earlier hold goes with it: no record on disk, no held lease in memory.
+		expect(service.list().find(l => l.agentId === `session-worktree:${wt.branch}`)?.state).toBe("released");
 		expect(await exists(path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path)))).toBe(false);
 	});
 });
