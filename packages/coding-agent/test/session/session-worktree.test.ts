@@ -25,6 +25,7 @@ import {
 import {
 	getWorkspaceLifecycleHost,
 	getWorkspaceLifecycleService,
+	WORKSPACE_LEASE_FILE,
 	type WorkspaceLease,
 } from "../../src/task/workspace-lifecycle";
 import type { SessionWorktree } from "../../src/worktree/backend";
@@ -338,7 +339,23 @@ describe("session worktree helpers (real git)", () => {
 			() => {},
 		);
 
-	for (const verdict of ["hold", "pass", "written-during-gate"] as const) {
+	/** Asserts `wt` was kept with `hold`, recorded as a held lease in the source repo's git dir, never inside `wt`. */
+	async function expectHeld(messages: string[], wt: SessionWorktree, hold: string): Promise<void> {
+		const record = path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path), WORKSPACE_LEASE_FILE);
+		expect(messages).toContain(
+			`Kept worktree ${shortenPath(wt.path)}: workspace release held: ${hold} (recorded in ${shortenPath(record)}).`,
+		);
+		expect(await Bun.file(record).json()).toMatchObject({
+			agentId: `session-worktree:${wt.branch}`,
+			state: "held",
+			holdReason: hold,
+			workspaceDir: wt.path,
+		});
+		expect(await exists(path.join(wt.path, WORKSPACE_LEASE_FILE))).toBe(false);
+		expect(await exists(wt.path)).toBe(true);
+	}
+
+	for (const verdict of ["hold", "throw", "pass", "written-during-gate"] as const) {
 		it(`force removal runs workspace release gates first (${verdict})`, async () => {
 			const wt = await create();
 			await Bun.write(path.join(wt.path, "dirty.txt"), "unpreserved\n");
@@ -346,6 +363,7 @@ describe("session worktree helpers (real git)", () => {
 			const unregister = getWorkspaceLifecycleHost().registerReleaseGate(async (lease, ctx) => {
 				seen.push({ lease, ...ctx, present: await exists(path.join(lease.workspaceDir, "dirty.txt")) });
 				if (verdict === "hold") return { ok: false, hold: "preservation unverified" };
+				if (verdict === "throw") throw new Error("archive write failed");
 				if (verdict === "written-during-gate") await Bun.write(path.join(wt.path, "late.txt"), "unpreserved\n");
 				return { ok: true };
 			});
@@ -359,19 +377,18 @@ describe("session worktree helpers (real git)", () => {
 					lease: { workspaceDir: wt.path, repoRoot: repo, baseline: { commit: wt.baseCommit } },
 				});
 				if (verdict === "hold") {
-					expect(messages).toEqual([
-						`Kept worktree ${shortenPath(wt.path)}: workspace release held: preservation unverified.`,
-					]);
+					await expectHeld(messages, wt, "preservation unverified");
 					expect(await Bun.file(path.join(wt.path, "dirty.txt")).text()).toBe("unpreserved\n");
 					expect(branchSha(repo, branch)).toBe(wt.baseCommit);
+				} else if (verdict === "throw") {
+					await expectHeld(messages, wt, "release gate failed: archive write failed");
 				} else if (verdict === "written-during-gate") {
-					expect(messages).toEqual([
-						`Kept worktree ${shortenPath(wt.path)}: it changed while its release gates ran.`,
-					]);
+					await expectHeld(messages, wt, "it changed while its release gates ran");
 					expect(await Bun.file(path.join(wt.path, "late.txt")).text()).toBe("unpreserved\n");
 				} else {
 					expect(messages).toEqual([]);
 					expect(await exists(wt.path)).toBe(false);
+					expect(await exists(path.join(repo, ".git", "omp-session-worktrees"))).toBe(false);
 				}
 			} finally {
 				unregister();
@@ -399,17 +416,14 @@ describe("session worktree helpers (real git)", () => {
 				},
 				() => {},
 			);
-			const held = "workspace release held: release gates did not finish within 60s.";
-			expect(await removeExitWorktrees(plan)).toEqual([
-				`Kept worktree ${shortenPath(newer.path)}: ${held}`,
-				`Kept worktree ${shortenPath(older.path)}: ${held}`,
-			]);
+			const messages = await removeExitWorktrees(plan);
+			expect(messages).toHaveLength(2);
+			await expectHeld(messages, newer, "release gates did not finish within 60s");
+			await expectHeld(messages, older, "release gates did not finish within 60s");
 			// One bound for the whole exit: the second worktree is kept without starting another gate.
 			expect(bound).toHaveBeenCalledTimes(1);
 			expect(bound).toHaveBeenCalledWith(60_000);
 			expect(started).toBe(1);
-			expect(await exists(older.path)).toBe(true);
-			expect(await exists(newer.path)).toBe(true);
 		} finally {
 			unregister();
 			bound.mockRestore();
@@ -437,10 +451,9 @@ describe("session worktree helpers (real git)", () => {
 		service.update(agentId, generation, { state: "held", holdReason: "capture failed" });
 		await service.whenSettled(agentId, generation);
 		const plan = await forcePlan(wt);
-		expect(await removeExitWorktrees(plan)).toEqual([
-			`Kept worktree ${shortenPath(wt.path)}: workspace release held: isolated task workspace ${agentId} is held: capture failed.`,
-		]);
-		expect(await exists(wt.path)).toBe(true);
+		const messages = await removeExitWorktrees(plan);
+		expect(messages).toHaveLength(1);
+		await expectHeld(messages, wt, `isolated task workspace ${agentId} is held: capture failed`);
 		// Once that workspace is released, nothing depends on the worktree any more.
 		service.update(agentId, generation, { state: "released" });
 		expect(await removeExitWorktrees(plan)).toEqual([]);
