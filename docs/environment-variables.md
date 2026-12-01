@@ -573,6 +573,22 @@ Shell subprocess filtering is separate (`packages/utils/src/env.ts`): it strips 
 | `STENCIL_SPOTLIGHT_URL`      | Overrides `spotlight.url`, the Spotlight ranking endpoint (default `https://cloud.stencil.so/v1/spotlight`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `OMP_DAEMON_IDLE_GRACE_MS`   | Milliseconds the per-user daemon lingers, once no `omp` client is connected and no unit holds it, before it exits (default `3000`). Every unit that has not stopped holds the daemon, detached ones excepted: a persistent service, and a unit waiting out its own idle timeout after its last client left; text prediction and speech engines stay warm, and keep the daemon running, for up to 15 minutes after their last use. Read by the daemon when an `omp` process launches it, as a JavaScript number (`2.5` reads as `2.5`, `5s` is not a number); zero, negative, and non-numeric values use the default. The daemon starts without the launching project's `.env` values, so set this in the shell environment |
 
+### Supermemory memory backend
+
+The API key, origin and namespace override are read from the process environment only; there is no
+`supermemory.*` setting for them, so a project-local config file cannot redirect the key to another origin,
+replace the account, or choose an arbitrary namespace of your account (`supermemory.scoping` only switches
+between `omp-global` and the per-repository namespace). Values from the current project's dotenv files are
+ignored for the same reason; the launch environment and your own `~/.env` or agent-dir `.env` count, unless the
+project's dotenv file defines the same name (then your own `.env` value counts, or the variable reads as unset; on macOS and Windows, where the launch environment cannot be told apart from dotenv values, this applies to a shell export too). Values loaded from the dotenv
+files of the directory `omp` was launched in stay ignored after switching to another project directory or editing those files (launched from your home, config or agent directory, its `.env` counts as your own).
+
+| Variable                | Accepted value / built-in default                                                                                                                                                                  |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SUPERMEMORY_API_KEY`   | Non-empty API key; unset leaves the backend inert                                                                                                                                                  |
+| `SUPERMEMORY_BASE_URL`  | `https:` URL, or `http:` on `localhost`/`127.0.0.1`/`[::1]`; default `https://api.supermemory.ai`; other URLs are rejected                                                                          |
+| `SUPERMEMORY_NAMESPACE` | Namespace for every session, overriding `supermemory.scoping` (the variable Supermemory's own CLI uses); 1–100 of `A-Z a-z 0-9 _ : -`; unset uses scoping; an invalid value leaves the backend inert |
+
 ### Hindsight memory backend
 
 Each supported environment variable overrides the corresponding `hindsight.*` setting, which in
