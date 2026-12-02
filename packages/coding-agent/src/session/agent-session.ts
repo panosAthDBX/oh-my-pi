@@ -10547,7 +10547,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// maintenance, while the live deltas are consumed only after maintenance:
 			// promotion/summary can rebuild the base prompt and clear a roster delta
 			// it subsumes, avoiding a contradictory materialized notice.
-			const toolCommandMountNoticeIndex = messages.length;
+			let toolCommandMountNoticeIndex = messages.length;
 			messages.push(message);
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			for (const msg of this.#pendingNextTurnMessages) {
@@ -10640,7 +10640,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const eager = messages.findIndex(
 						candidate => candidate.role === "custom" && candidate.customType === EAGER_TODO_PRELUDE_MESSAGE_TYPE,
 					);
-					if (eager >= 0) messages.splice(eager, 1);
+					if (eager >= 0) {
+						messages.splice(eager, 1);
+						// The reminder is a prepended prelude: keep the reserved notice slot ahead of the user message.
+						if (eager < toolCommandMountNoticeIndex) toolCommandMountNoticeIndex--;
+					}
 				}
 			}
 			// Consume the mount notice only when its previewed revision still holds.
