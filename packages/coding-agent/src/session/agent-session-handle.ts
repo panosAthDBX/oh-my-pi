@@ -186,6 +186,11 @@ export interface AgentSessionHandle {
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** Dispose the session and release its resources. */
 	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/**
+	 * Teardown past its deadline: fail whatever this session still owes from its home thread (a worker-homed
+	 * mirror ends its worker, rejecting the calls awaiting it), so nothing waits on it any longer.
+	 */
+	abandon?(reason: string): void;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */

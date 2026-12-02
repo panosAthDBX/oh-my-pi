@@ -243,6 +243,11 @@ export interface RpcLinkOptions {
 	readonly syncReplies?: RpcSyncChannel;
 	/** Upper bound for one sync call; a wedged main thread fails the call instead of hanging the worker. */
 	readonly syncTimeoutMs?: number;
+	/**
+	 * Called with `true` when this end starts its first outstanding {@link RpcLink.call} and with `false` once none
+	 * is left (replied, failed, or rejected by close). Main uses it to keep a worker referenced while awaiting it.
+	 */
+	readonly onCallsInFlight?: (inFlight: boolean) => void;
 }
 
 /** A value could not be encoded for the wire. */
@@ -463,6 +468,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	readonly #handlers = new Map<string, Handler>();
 	readonly #notes = new Map<string, Handler>();
 	readonly #pending = new Map<number, Settler>();
+	readonly #onCallsInFlight: ((inFlight: boolean) => void) | undefined;
 	readonly #codecs: RpcCodec<unknown>[] = [];
 	readonly #exportedClasses = new Map<string, ExportedClass>();
 	readonly #importedClasses = new Map<string, (remote: RemoteObject<RpcApi>) => object>();
@@ -486,6 +492,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		this.#sync = options.sync;
 		this.#syncReplies = options.syncReplies;
 		this.#syncTimeoutMs = options.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
+		this.#onCallsInFlight = options.onCallsInFlight;
 		this.#exportKey = Symbol(`rpc.export.${options.name}`);
 		this.#importKey = Symbol(`rpc.import.${options.name}`);
 		this.#detach = endpoint.listen(frame => this.#receive(frame));
@@ -568,8 +575,10 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		this.#closed = reason;
 		this.#detach();
 		const error = RpcClosedError.forLink(this.name, reason);
+		const hadCalls = this.#pending.size > 0;
 		for (const pending of this.#pending.values()) pending.reject(error);
 		this.#pending.clear();
+		if (hadCalls) this.#onCallsInFlight?.(false);
 		for (const pending of this.#promiseImports.values()) pending.reject(error);
 		this.#promiseImports.clear();
 		for (const entry of this.#exports.values()) entry.detach?.();
@@ -592,11 +601,13 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		}
 		const id = this.#nextId++;
 		this.#pending.set(id, settler);
+		if (this.#pending.size === 1) this.#onCallsInFlight?.(true);
 		try {
 			this.#endpoint.send({ t: "call", id, m: method, a: encoded, raw: encoded === args });
 		} catch (error) {
 			// DataCloneError: fail this one call, never the link.
 			this.#pending.delete(id);
+			if (this.#pending.size === 0) this.#onCallsInFlight?.(false);
 			settler.reject(error);
 		}
 	}
@@ -650,6 +661,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 				const pending = this.#pending.get(frame.id);
 				if (!pending) return;
 				this.#pending.delete(frame.id);
+				if (this.#pending.size === 0) this.#onCallsInFlight?.(false);
 				try {
 					if (frame.t === "ok") pending.resolve(frame.raw ? frame.v : this.#decode(frame.v));
 					else pending.reject(this.#decode(frame.e));

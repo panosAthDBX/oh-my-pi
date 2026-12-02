@@ -146,6 +146,8 @@ export class SubagentWorker implements WorkerPeer {
 	#runs = 0;
 	#holds = 0;
 	#booted = false;
+	/** Main has calls out to this worker awaiting replies (see {@link #syncRef}). */
+	#callsInFlight = false;
 	#exitReason: string | undefined;
 
 	constructor(options: SubagentWorkerOptions = {}) {
@@ -181,7 +183,14 @@ export class SubagentWorker implements WorkerPeer {
 					};
 				},
 			},
-			{ name: `main↔${this.threadId}`, syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
+			{
+				name: `main↔${this.threadId}`,
+				syncReplies: { port: channel.port1, counter: new Int32Array(counter) },
+				onCallsInFlight: inFlight => {
+					this.#callsInFlight = inFlight;
+					this.#syncRef();
+				},
+			},
 		);
 		worker.addEventListener("error", event => {
 			const message = event.error instanceof Error ? event.error.message : event.message;
@@ -299,11 +308,19 @@ export class SubagentWorker implements WorkerPeer {
 		this.#loadChanged();
 	}
 
+	/**
+	 * Ref'd while held (runs, residents) or, once booted, while main awaits a reply from it: a session's
+	 * mirror drops its hold when dispose begins on the worker, and an RPC host at stdin EOF has nothing
+	 * else keeping its loop alive until the dispose reply lands. Boot and warm-up calls stay unref'd.
+	 */
+	#syncRef(): void {
+		if (this.#exitReason !== undefined) return;
+		if (this.load > 0 || (this.#booted && this.#callsInFlight)) this.#worker.ref();
+		else this.#worker.unref();
+	}
+
 	#loadChanged(): void {
-		if (this.#exitReason === undefined) {
-			if (this.load > 0) this.#worker.ref();
-			else this.#worker.unref();
-		}
+		this.#syncRef();
 		try {
 			this.#options.onLoadChange?.(this);
 		} catch (error) {

@@ -521,7 +521,7 @@ const SHUTDOWN_HELD = { state: "held", holdReason: "shutdown deadline: release i
 
 describe("workspace lifecycle at shutdown", () => {
 	it("waits past the agent grace for a slow gated release, then removes", async () => {
-		// Real time on purpose: dispose bounds releases with AbortSignal.timeout, which fake timers do not drive.
+		// Real time on purpose: the gate's sleep and dispose's release bound are both real timers here.
 		gate(async () => {
 			await Bun.sleep(6000);
 			return { ok: true };

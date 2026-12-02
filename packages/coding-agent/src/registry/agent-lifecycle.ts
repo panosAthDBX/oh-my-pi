@@ -60,6 +60,7 @@ export const WORKSPACE_RELEASE_BOUND_MS = 60_000;
  */
 const HELD_WRITE_HEADROOM_MS = 5000;
 const SHUTDOWN_HOLD_REASON = "shutdown deadline: release incomplete";
+const SHUTDOWN_ABANDON_REASON = "shutdown deadline: session teardown unanswered";
 
 async function persistAgentTombstone(ref: AgentRef, sessionFile: string): Promise<void> {
 	const marker = getAgentTombstonePath(sessionFile);
@@ -857,21 +858,40 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// Snapshot before releasing: the releases below move their own leases to `releasing`.
 		const gatedIds = new Set(ids.filter(id => workspaces.hasGatedRelease(id)));
 		const inFlight = workspaces.inFlightGatedReleases().filter(r => !ids.includes(r.agentId));
-		/** Wait for `work` until `until`; on expiry keep an owned release reachable and hold a gated lease. */
-		const bounded = async (id: string, work: Promise<void>, until: number, gated: boolean, owned: boolean) => {
-			// Expiry is the timer firing, never a wall-clock comparison that could miss it by a millisecond.
-			const timeout = AbortSignal.timeout(Math.max(0, until - Date.now()));
+		/**
+		 * Wait for `work` until `until`; on expiry keep an owned release reachable, hold a gated lease, then abandon
+		 * the session's home so calls it never answered reject instead of keeping the process waiting on them.
+		 */
+		const bounded = async (
+			id: string,
+			work: Promise<void>,
+			until: number,
+			gated: boolean,
+			owned: boolean,
+			session?: AgentSessionHandle | null,
+		) => {
+			// Expiry is the timer firing, never a wall-clock comparison that could miss it by a millisecond. A ref'd
+			// timer, not `AbortSignal.timeout`: a release waiting only on unref'd work must still expire and hold its
+			// lease rather than let the loop drain (stdin EOF in RPC mode) with the lease left as it was.
+			const expiry = new AbortController();
+			const timer = setTimeout(
+				() => expiry.abort(new DOMException("The operation timed out.", "TimeoutError")),
+				Math.max(0, until - Date.now()),
+			);
 			try {
-				await untilAborted(timeout, () => work);
+				await untilAborted(expiry.signal, () => work);
 			} catch (error) {
-				if (timeout.aborted) {
+				if (expiry.signal.aborted) {
 					if (owned) trackLateCleanup(work, { id, resource: "adopted-agent" });
 					if (gated) await workspaces.holdAtShutdown(id, SHUTDOWN_HOLD_REASON);
+					session?.abandon?.(SHUTDOWN_ABANDON_REASON);
 				}
 				logger.warn("Agent cleanup exceeded its deadline", {
 					id,
 					error: error instanceof Error ? error.message : String(error),
 				});
+			} finally {
+				clearTimeout(timer);
 			}
 		};
 		const gatedWork: Promise<void>[] = [];
@@ -879,8 +899,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			...ids.map(id => {
 				const gated = gatedIds.has(id);
 				const running = this.#registry.get(id)?.status === "running";
+				// Read before releasing: the release detaches the session from its ref.
+				const session = this.#registry.get(id)?.session;
 				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
-				const waited = bounded(id, release, gated ? workspaceDeadlineAt : deadlineAt, gated, true);
+				const waited = bounded(id, release, gated ? workspaceDeadlineAt : deadlineAt, gated, true, session);
 				if (gated) gatedWork.push(waited);
 				return waited;
 			}),
