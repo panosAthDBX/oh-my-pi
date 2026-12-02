@@ -248,6 +248,8 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/** Ends the home worker; {@link RemoteAgentSession.abandon} uses it to fail calls the home will never answer. */
+	readonly endHome?: (reason: string) => void;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -277,6 +279,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
+	readonly #endHome: ((reason: string) => void) | undefined;
 	#state: PublishedSessionState;
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
 	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
@@ -316,6 +319,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#host = init.host;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
+		this.#endHome = init.endHome;
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
@@ -887,6 +891,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
+	}
+
+	/**
+	 * Teardown past its deadline: end the home worker, so a dispose (or any other call) it never answered
+	 * rejects instead of keeping this process waiting on it. Every other session homed there ends with it.
+	 */
+	abandon(reason: string): void {
+		this.#endHome?.(reason);
 	}
 
 	/** Bridge only: merge a state patch from the publisher. */
