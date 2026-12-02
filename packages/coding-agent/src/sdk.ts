@@ -212,7 +212,12 @@ import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
-import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
+import {
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	freeAgentIdForSpawn,
+	WORKSPACE_RELEASE_BOUND_MS,
+} from "./registry/agent-lifecycle";
 import { IrcBus } from "./irc/bus";
 import {
 	type AgentKind,
@@ -6565,6 +6570,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const originalDispose = session.dispose.bind(session);
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+				// Gated workspace releases are bounded from teardown start: the steps before
+				// lifecycle dispose count against the bound instead of extending the exit.
+				const workspaceDeadlineAt = Date.now() + WORKSPACE_RELEASE_BOUND_MS;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -6586,7 +6594,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						await AgentLifecycleManager.global().dispose();
+						await AgentLifecycleManager.global().dispose(undefined, workspaceDeadlineAt);
 					}
 					await originalDispose(disposeOptions);
 				} finally {

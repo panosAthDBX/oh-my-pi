@@ -127,6 +127,7 @@ export class RemoteAgentLifecycle
 		adopt: "notify",
 		has: "callSync",
 		reclaimDeadCorpse: "call",
+		isReviving: "callSync",
 		isParking: "callSync",
 		park: "call",
 		ensureLive: "call",
@@ -150,7 +151,7 @@ export class RemoteAgentLifecycle
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
 	}
 
-	dispose(_deadlineAt?: number): Promise<void> {
+	dispose(_deadlineAt?: number, _workspaceDeadlineAt?: number): Promise<void> {
 		return Promise.reject(new Error("The agent lifecycle is torn down by the main thread"));
 	}
 }
