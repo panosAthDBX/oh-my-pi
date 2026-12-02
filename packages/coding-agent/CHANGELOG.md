@@ -6,6 +6,28 @@
 
 - Added the `supermemory` memory backend on the Supermemory v5 namespace API: first-turn recall (profile facts with editable ids, inferred facts marked `[inferred]`) and recall in compaction summaries, both bounded by `supermemory.recallTimeoutMs` so a hung server cannot hold a turn for long, periodic retention (retried after resume), `recall`/`retain`/`learn`/`memory_edit` (including a dry-run `preview_forget` by meaning), `read memory://<id>` with version history and source document, writes that survive outages, subagents that share the parent's memory, and a `SUPERMEMORY_NAMESPACE` override ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
 
+## Local custom build (not an upstream release): workspace-lifecycle
+
+These entries describe local customisations carried on top of upstream 19.4.11; they are not part of any upstream release.
+
+### Added
+
+- Added the plugin host companion `ctx.workspaceLifecycle` (apiVersion 1): isolated-workspace leases, explicit gated release and release gates. A gate hold, a failed capture or a failed teardown keeps (holds) the workspace instead of removing it, and a stale generation or a reused slot holds rather than deletes
+- Added the task `baseline` field (flat or per `tasks[]` item): the commit-ish an isolated spawn starts from exactly (implies `isolated`); an unresolvable baseline fails the spawn instead of copying the working tree, and an ovnfs checkout moved to an explicit baseline is diffed against a fresh baseline rather than its capture
+
+### Changed
+
+- A finished kept-alive isolated subagent can be messaged while its workspace lease is live; an aborted isolated subagent is never offered as resumable
+
+### Fixed
+
+- Session teardown waits up to 60 seconds (from teardown start) for an agent whose isolated workspace release runs plugin gates, and holds a signal exit open only for those; a lease still unsettled at that bound is persisted `held` and never removed afterwards. Ungated isolated releases keep upstream's signal-exit cleanup ([#18519](https://github.com/can1357/oh-my-pi/issues/18519))
+- Workspace-lifecycle plugin gates and lease inventory include nested worker-owned isolated tasks; a dead worker holds its workspace rather than silently losing ownership. Each extension's `ctx.workspaceLifecycle` is bound to that extension, so a gate the same extension registers on main and in worker threads runs once per release; a gate from an extension only a worker loaded still runs, and another thread's registration takes over when the running one unsubscribes or its worker exits
+- Isolated workspaces remain protected when their lease changes during release gates or persistence, and reused workspace slots keep the newest ownership record
+- `worktree.onExit` removal of a session-owned worktree, `force` included, runs the workspace-lifecycle release gates first and keeps the worktree when a gate holds or fails, when the gates do not finish within the 60-second workspace release bound (shared by all worktrees of one exit), when the worktree changed while they ran, or while an unreleased isolated task workspace forked from it exists. The hold is persisted as a `held` workspace lease in the source repository's git dir (`.git/omp-session-worktrees/<name>/.omp-workspace-lease.json`), never inside the worktree; without gates or dependent workspaces it removes as before
+- ovnfs lifecycle leases retain the separate ownership record path and report failed checkout cleanup as a hold
+- Fixed an auto-prewalk arm that drops the eager todo reminder delivering pending tool-roster, `xd://`, eval-prelude, session-agent and skill notices after the user's task instead of before it
+
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes
