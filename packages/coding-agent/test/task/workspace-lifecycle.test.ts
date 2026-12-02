@@ -607,6 +607,41 @@ describe("workspace lifecycle at shutdown", () => {
 		expect(host.list().some(l => l.agentId === "NoLease")).toBe(false);
 	});
 
+	it("abandons an expired session's home only once every bound ran out, so a gated release there can finish", async () => {
+		// One worker homes both agents: abandoning the hung one ends it, failing whatever still waits on it.
+		const workerEnded = Promise.withResolvers<never>();
+		workerEnded.promise.catch(() => {});
+		let abandoned = 0;
+		gate(async () => {
+			// The gated release's gate needs that worker for 300 ms, inside its 600 ms workspace bound.
+			await Promise.race([Bun.sleep(300), workerEnded.promise]);
+			return { ok: true };
+		});
+		await spawn("GatedOnWorker");
+		const before = lease("GatedOnWorker");
+		const { promise: never } = Promise.withResolvers<void>();
+		const hung = {
+			dispose: () => never,
+			abandon: () => {
+				abandoned++;
+				workerEnded.reject(new Error("worker ended"));
+			},
+		} as unknown as AgentSession;
+		AgentRegistry.global().register({
+			id: "HungOnWorker",
+			displayName: "HungOnWorker",
+			kind: "sub",
+			session: hung,
+			status: "idle",
+		});
+		AgentLifecycleManager.global().adopt("HungOnWorker", { idleTtlMs: 0 });
+		// The hung agent's 100 ms grace runs out first; its worker must outlive the gated release's bound.
+		await AgentLifecycleManager.global().dispose(Date.now() + 100, Date.now() + 600);
+		expect(lease("GatedOnWorker").state).toBe("released");
+		expect(await exists(before.baseDir)).toBe(false);
+		expect(abandoned).toBe(1);
+	});
+
 	it("does not extend a signal exit when no release gate is registered", async () => {
 		await spawn("NoGateLease");
 		const before = lease("NoGateLease");
