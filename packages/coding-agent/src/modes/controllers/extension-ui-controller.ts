@@ -503,7 +503,7 @@ export class ExtensionUiController {
 		const runner = this.ctx.session.extensionRunner;
 		const ui = runner?.getUIContext();
 		if (!runner || !ui) return;
-		for (const { definition } of runner.getAllRegisteredTools()) {
+		for (const { definition, extensionPath } of runner.getAllRegisteredTools()) {
 			if (!definition.onSession) continue;
 			try {
 				await definition.onSession(
@@ -511,6 +511,7 @@ export class ExtensionUiController {
 					{
 						...runner.createContext(),
 						ui,
+						workspaceLifecycle: runner.workspaceLifecycleFor(extensionPath),
 						hasUI: true,
 						compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 					},

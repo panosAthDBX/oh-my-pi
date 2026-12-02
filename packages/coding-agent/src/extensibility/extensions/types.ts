@@ -103,6 +103,15 @@ import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
+import type { WorkspaceLifecycleHost } from "../../task/workspace-lifecycle";
+export type {
+	WorkspaceLease,
+	WorkspaceLeaseState,
+	WorkspaceLifecycleHost,
+	WorkspaceReleaseGate,
+	WorkspaceReleaseResult,
+	WorkspaceReleaseTrigger,
+} from "../../task/workspace-lifecycle";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
@@ -865,6 +874,12 @@ export interface ExtensionContext {
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
 	 */
 	cancelAsyncJob(id: string): boolean;
+	/**
+	 * Isolated-workspace leases and gated release (host companion, apiVersion 1). Absent on hosts without it.
+	 * One object per extension per thread; a gate registered through it runs once per release however many
+	 * threads load this extension.
+	 */
+	workspaceLifecycle?: WorkspaceLifecycleHost;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 	/** Whether UI is available (false in print/RPC mode) */

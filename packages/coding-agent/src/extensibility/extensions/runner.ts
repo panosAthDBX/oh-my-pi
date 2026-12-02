@@ -137,6 +137,7 @@ import {
 	cfgExtensionHandlersToolCallTimeoutMs,
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
+import { getWorkspaceLifecycleHost, type WorkspaceLifecycleHost } from "../../task/workspace-lifecycle";
 
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
@@ -348,17 +349,24 @@ function createHandlerUIContext(
  * Scope `ctx` to a single handler run without spreading it: `{ ...ctx }` would
  * snapshot live accessors (notably the `model` getter), so a handler calling
  * `pi.setModel()` and then reading `ctx.model` would see a stale model.
- * Prototype delegation keeps every getter live while overriding `ui`.
+ * Prototype delegation keeps every getter live while overriding `ui` and
+ * binding `workspaceLifecycle` to the handler's own extension.
  */
 function createHandlerContext(
 	ctx: ExtensionContext,
 	ui: ExtensionUIContext,
+	owner: string,
 	handlerSignal: AbortSignal,
 	timeoutBudget?: HandlerTimeoutBudget,
 ): ExtensionContext {
 	const scoped: ExtensionContext = Object.create(ctx);
 	Object.defineProperty(scoped, "ui", {
 		value: createHandlerUIContext(ui, handlerSignal, timeoutBudget),
+		enumerable: true,
+		configurable: true,
+	});
+	Object.defineProperty(scoped, "workspaceLifecycle", {
+		value: getWorkspaceLifecycleHost(owner),
 		enumerable: true,
 		configurable: true,
 	});
@@ -1289,6 +1297,7 @@ export class ExtensionRunner {
 					if (this.#suspendedExtensions.has(ext)) return false;
 					const ctx = this.createContext();
 					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
+					ctx.workspaceLifecycle = getWorkspaceLifecycleHost(ext.resolvedPath);
 					for (const handler of ext.fileWriteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -1309,6 +1318,7 @@ export class ExtensionRunner {
 					if (this.#suspendedExtensions.has(ext)) return false;
 					const ctx = this.createContext();
 					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
+					ctx.workspaceLifecycle = getWorkspaceLifecycleHost(ext.resolvedPath);
 					for (const handler of ext.fileDeleteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -2043,6 +2053,7 @@ export class ExtensionRunner {
 		const ctx: ExtensionContext =
 			ui && ui !== this.#uiContext ? Object.create(base, { hasUI: { value: true } }) : base;
 		ctx.ui = this.#uiForOwner(ui ?? this.#uiContext, owner.resolvedPath);
+		ctx.workspaceLifecycle = getWorkspaceLifecycleHost(owner.resolvedPath);
 		for (const handler of handlers) {
 			try {
 				await this.runScoped(() => handler(event, ctx));
@@ -2119,6 +2130,9 @@ export class ExtensionRunner {
 	 *
 	 * `agent` replaces this runner's identity as `ctx.agent` for work done on behalf of another
 	 * agent that shares the runner (the advisor's toolset, see `ExtensionToolWrapper`).
+	 *
+	 * `delegation.extensionPath` (an extension's `path`) also binds `ctx.workspaceLifecycle` to that
+	 * extension; without one the host is unbound (unkeyed release gates).
 	 */
 	createContext(
 		model?: Model,
@@ -2146,6 +2160,7 @@ export class ExtensionRunner {
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
+			workspaceLifecycle: this.workspaceLifecycleFor(delegation?.extensionPath),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -2229,6 +2244,14 @@ export class ExtensionRunner {
 		};
 	}
 
+	/** `ctx.workspaceLifecycle` bound to the extension loaded from `extensionPath` (its `path`). */
+	workspaceLifecycleFor(extensionPath: string | undefined): WorkspaceLifecycleHost {
+		// Unknown or absent path: an unbound host, whose gates always run (never wrongly deduplicated).
+		return getWorkspaceLifecycleHost(
+			this.getLoadedExtensions().find(ext => ext.path === extensionPath)?.resolvedPath,
+		);
+	}
+
 	/**
 	 * Request a graceful shutdown. Called by extension tools and event handlers.
 	 */
@@ -2261,6 +2284,7 @@ export class ExtensionRunner {
 		return {
 			...this.createContext(),
 			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
+			workspaceLifecycle: this.workspaceLifecycleFor(extensionPath),
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
 			newSession: options => this.#newSessionHandler(options),
@@ -2312,6 +2336,7 @@ export class ExtensionRunner {
 							const handlerContext = createHandlerContext(
 								ctx,
 								this.#uiForOwner(ctx.ui, ext.resolvedPath),
+								ext.resolvedPath,
 								handlerSignal,
 								event.type === "tool_call" ||
 									event.type === TODO_APPLY_EVENT ||
