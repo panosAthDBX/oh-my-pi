@@ -897,7 +897,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					})
 				: undefined;
 		try {
-			await Promise.all(work);
+			// Settled, not all: abandoning before every bound elapsed would end a worker under a sibling still in its bound.
+			await Promise.allSettled(work);
 		} finally {
 			cancelSignalHold?.();
 			// Only now: abandoning a worker-homed session ends its whole worker, which may also home a gated release

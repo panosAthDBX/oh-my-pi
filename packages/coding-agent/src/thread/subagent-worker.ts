@@ -331,6 +331,8 @@ export class SubagentWorker implements WorkerPeer {
 	#die(reason: string): void {
 		if (this.#exitReason !== undefined) return;
 		this.#exitReason = reason;
+		// A worker ended while main still held a ref to it (abandon at a shutdown bound) must not keep the process alive.
+		this.#worker.unref();
 		this.#worker.terminate();
 		this.#handshake.reject(new Error(`Subagent worker ${this.threadId} exited before ready: ${reason}`));
 		this.link.close(reason);
