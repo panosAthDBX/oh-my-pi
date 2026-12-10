@@ -158,6 +158,8 @@ function dropReviver(adopted: AdoptedAgent | undefined): void {
 interface ParkInFlight {
 	/** The exact ref this park was started for. */
 	ref: AgentRef;
+	/** The session this park detaches and disposes; shutdown abandons it if that dispose outlives its bound. */
+	session: AgentSessionHandle;
 	/** Resolves when the park attempt finishes (success, cancel, or dispose error). */
 	promise: Promise<void>;
 	/** Cancel before the session is detached. Returns true if cancel took effect. */
@@ -466,6 +468,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		let cancelled = false;
 		const park: ParkInFlight = {
 			ref,
+			session,
 			promise: undefined as unknown as Promise<void>,
 			cancel: () => {
 				// Cancel only before detach — once detached the old session is already
@@ -900,9 +903,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const work = [
 			...ids.map(id => {
 				const gated = gatedIds.has(id);
-				const running = this.#registry.get(id)?.status === "running";
-				// Read before releasing: the release detaches the session from its ref.
-				const session = this.#registry.get(id)?.session;
+				const ref = this.#registry.get(id);
+				const running = ref?.status === "running";
+				// Read before releasing: the release detaches the session from its ref. A park detaches its session
+				// before awaiting the dispose this release then waits on; that handle stays reachable here, so an
+				// unanswered park dispose is abandoned too, without reattaching it to the registry.
+				const park = this.#parks.get(id);
+				const session = ref?.session ?? (park?.detached && park.ref === ref ? park.session : undefined);
 				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
 				const waited = bounded(id, release, gated ? workspaceDeadlineAt : deadlineAt, gated, true, session);
 				if (gated) gatedWork.push(waited);

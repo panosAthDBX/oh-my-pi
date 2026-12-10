@@ -485,6 +485,28 @@ describe("AgentLifecycleManager", () => {
 		await flushAsync();
 	});
 
+	it("abandons a session still disposing for a park once the shutdown bound expires", async () => {
+		// A worker-homed session whose home never answers the park's dispose: only `abandon` ends that wait.
+		const parking = gatedSessionStub();
+		const abandoned: string[] = [];
+		Object.assign(parking.session, { abandon: (reason: string) => abandoned.push(reason) });
+		const ref = registerIdleSub("parking-Sub", parking.session);
+		lifecycle.adopt("parking-Sub", { idleTtlMs: 0 }, ref);
+		const parked = lifecycle.park("parking-Sub");
+		await parking.disposing.promise;
+		// The park detached the session from its ref before awaiting the dispose.
+		expect(ref.session).toBeNull();
+
+		vi.useFakeTimers();
+		const disposed = lifecycle.dispose(Date.now() + 50, Date.now() + 50);
+		vi.advanceTimersByTime(50);
+		await disposed;
+
+		expect(abandoned).toEqual(["shutdown deadline: session teardown unanswered"]);
+		parking.finish.resolve();
+		await parked;
+	});
+
 	it("a delayed release cannot remove or mutate a replacement ref with the same id", async () => {
 		const old = gatedSessionStub();
 		const oldRef = registerIdleSub("cas-Sub", old.session);
