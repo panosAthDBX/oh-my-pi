@@ -10,7 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { __resetDirsFromEnvForTests, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -27,6 +27,14 @@ import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
+import { nativeWorkspace, prepareIsolationContext, runIsolatedSubprocess } from "../../src/task/isolation-runner";
+import {
+	getWorkspaceLifecycleHost,
+	getWorkspaceLifecycleService,
+	installWorkspaceLifecycleService,
+	WorkspaceLifecycleService,
+} from "../../src/task/workspace-lifecycle";
+import { parseIsolationBackend } from "../../src/task/worktree";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
@@ -45,6 +53,8 @@ setDefaultTimeout(120_000);
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
+/** → a `read` of `marker.txt`, relative to the session's cwd. */
+const READ_MARKER_TASK = `omp-test-scripted-read-marker-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 
@@ -167,6 +177,8 @@ class FakeModelServer {
 			reply = { text: `tool said: ${messageText(last.content)}` };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
+		} else if (runTurn && userText.includes(READ_MARKER_TASK)) {
+			reply = { tool: "read", args: { path: "marker.txt" } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -185,6 +197,17 @@ const AGENT: AgentDefinition = {
 	systemPrompt: `You are a test agent (${AGENT_MARKER}).`,
 	source: "bundled",
 	tools: ["read", "bash"],
+};
+
+const BASE_SETTINGS = {
+	"task.agentIdleTtlMs": 0,
+	"task.completionProbe": false,
+	"compaction.enabled": false,
+	"retry.enabled": false,
+	"todo.enabled": false,
+	"todo.reminders": false,
+	"advisor.enabled": false,
+	modelRoles: { default: MODEL },
 };
 
 let root: string;
@@ -234,16 +257,7 @@ beforeEach(async () => {
 	authStorage = createInMemoryAuthStorage();
 	modelRegistry = new ModelRegistry(authStorage, modelsPath);
 	await modelRegistry.refresh();
-	settings = Settings.isolated({
-		"task.agentIdleTtlMs": 0,
-		"task.completionProbe": false,
-		"compaction.enabled": false,
-		"retry.enabled": false,
-		"todo.enabled": false,
-		"todo.reminders": false,
-		"advisor.enabled": false,
-		modelRoles: { default: MODEL },
-	});
+	settings = Settings.isolated(BASE_SETTINGS);
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });
 	costGate = new CostGate(settings, 0, () => {});
 	eventBus = new EventBus();
@@ -307,7 +321,7 @@ function runOptions(id: string, task: string, extra: Partial<ExecutorOptions> = 
 }
 
 /** A real main-thread root session, as main.ts hands the persisted reviver factory. */
-function rootSession(): AgentSession {
+function rootSession(agentId = MAIN_AGENT_ID): AgentSession {
 	const model = modelRegistry.find("fake", "fake-model");
 	if (!model) throw new Error("fake model missing from the main registry");
 	const agent = new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm });
@@ -316,7 +330,7 @@ function rootSession(): AgentSession {
 		sessionManager: SessionManager.inMemory(cwd),
 		settings,
 		modelRegistry,
-		agentId: MAIN_AGENT_ID,
+		agentId,
 	});
 	cleanups.push(() => session.dispose());
 	return session;
@@ -506,4 +520,114 @@ describe("subagent runs routed into pooled workers", () => {
 		});
 		expect(again.output).toBe("pong");
 	});
+
+	it("keeps a cap-parked isolated worker child resumable in its leased checkout after the worker idles, then releases it through the gates", async () => {
+		// Fleet shape: an isolated kept-alive child on a worker, a pool that retires idle workers, and the idle-agent cap.
+		const workspaces = new WorkspaceLifecycleService();
+		const previousService = getWorkspaceLifecycleService();
+		installWorkspaceLifecycleService(workspaces);
+		cleanups.push(() => installWorkspaceLifecycleService(previousService));
+		setWorktreesDir(path.join(root, "wt"));
+		cleanups.push(() => setWorktreesDir(undefined));
+		pool.dispose();
+		const idleMs = 200;
+		pool = new SubagentWorkerPool({
+			maxWorkers: () => 1,
+			idleMs,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		setSubagentWorkerPoolForTests(pool);
+		const repo = path.join(root, "repo");
+		await fs.mkdir(repo);
+		for (const args of [
+			["init", "-q", "-b", "main"],
+			["config", "user.email", "t@example.com"],
+			["config", "user.name", "t"],
+		])
+			await git(repo, args);
+		await Bun.write(path.join(repo, "a.txt"), "one\n");
+		await git(repo, ["add", "."]);
+		await git(repo, ["commit", "-qm", "one"]);
+
+		const result = await runIsolatedSubprocess({
+			baseOptions: runOptions("Iso", "ping", { cwd: repo }),
+			context: await prepareIsolationContext(repo),
+			openWorkspace: nativeWorkspace(parseIsolationBackend("apfs")),
+			agentId: "Iso",
+			mergeMode: "patch",
+			artifactsDir: path.join(root, "artifacts"),
+			buildFailureResult: error => {
+				throw error;
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		const lease = getWorkspaceLifecycleHost()
+			.list()
+			.find(item => item.agentId === "Iso");
+		if (!lease) throw new Error("no lease for the isolated child");
+		expect(lease.state).toBe("idle");
+		// Only the leased checkout has this file, so reading it proves where the follow-up runs.
+		await Bun.write(path.join(lease.workspaceDir, "marker.txt"), `leased-${SCRIPT_ID}\n`);
+		const registry = AgentRegistry.global();
+		const mirror = mirrorOf(registry.get("Iso")?.session);
+		await waitFor(() => !mirror.ircWakesPending);
+
+		// Another idle agent adopted under a cap of one parks the longest-idle one: the isolated child.
+		const other = rootSession("Other");
+		const otherRef = registry.register({
+			id: "Other",
+			displayName: "Other",
+			kind: "sub",
+			session: other,
+			sessionFile: null,
+			status: "idle",
+		});
+		const lifecycle = AgentLifecycleManager.global();
+		lifecycle.adopt("Other", { idleTtlMs: 0, maxIdleAgents: 1 }, otherRef);
+		await waitFor(() => registry.get("Iso")?.status === "parked" && mirror.closed);
+		expect(workspaces.hasLiveWorkspace("Iso")).toBe(true);
+		// A real delay on purpose: the pool's idle retirement is a real timer on main racing real worker threads,
+		// which fake timers cannot drive. Four idle periods let a worker left without load retire.
+		await Bun.sleep(idleMs * 4);
+
+		// Production wiring: the cold factory, which refuses isolated transcripts by design.
+		lifecycle.setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: rootSession(),
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			}),
+			() => 0,
+		);
+		const followUp = await runSubagentFollowUpTurn({ id: "Iso", agent: AGENT, message: READ_MARKER_TASK });
+		expect(followUp.error).toBeUndefined();
+		expect(followUp.output).toContain(`leased-${SCRIPT_ID}`);
+		const revived = mirrorOf(registry.get("Iso")?.session);
+		await waitFor(() => !revived.isStreaming && !revived.ircWakesPending);
+
+		const gated: string[] = [];
+		cleanups.push(
+			getWorkspaceLifecycleHost().registerReleaseGate(async item => {
+				gated.push(`${item.agentId}:${item.generation}`);
+				return { ok: true };
+			}),
+		);
+		expect(await lifecycle.release("Iso")).toBe(true);
+		await workspaces.whenSettled("Iso", lease.generation);
+		expect(gated).toEqual([`Iso:${lease.generation}`]);
+		expect(await Bun.file(path.join(lease.workspaceDir, "marker.txt")).exists()).toBe(false);
+		// Settling the lease lets the worker go: nothing holds it for the released agent.
+		await waitFor(() => (pool.forThread(revived.home)?.load ?? 0) === 0);
+	});
+
 });
+
+async function git(cwd: string, args: string[]): Promise<void> {
+	const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+	const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+	if (code !== 0) throw new Error(`git ${args.join(" ")}: ${stderr}`);
+}
