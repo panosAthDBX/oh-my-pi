@@ -17,6 +17,7 @@ import {
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
+import { getWorkspaceLifecycleService } from "../task/workspace-lifecycle";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
 import {
 	agentTranscriptStorage,
@@ -688,7 +689,10 @@ async function registerPersistedSubagentsFromDir(
 			existing.status === "parked" &&
 			existing.session === null &&
 			typeof existing.sessionFile === "string" &&
-			(!sameStorage || !sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile));
+			(!sameStorage || !sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile)) &&
+			// A parked agent that still owns a live isolated workspace stays: replacing it would drop its adoption,
+			// and with it the warm reviver that is the only way back into that checkout.
+			!getWorkspaceLifecycleService().hasLiveWorkspace(id);
 		if (existing && !replaceable) {
 			// A fork or rewind can copy a running, idle or killed transcript without
 			// detaching its source ref (a killed one revived after the copy runs again
@@ -743,7 +747,11 @@ async function registerPersistedSubagentsFromDir(
 			const current = registry.get(id);
 			const stillUnclaimed = expected === null && !current;
 			const stillReplaceable =
-				expected !== null && current === expected && current.status === "parked" && current.session === null;
+				expected !== null &&
+				current === expected &&
+				current.status === "parked" &&
+				current.session === null &&
+				!getWorkspaceLifecycleService().hasLiveWorkspace(id);
 			// SessionManager.open writes title+session before createAgentSession
 			// claims the id. Parking that stub makes the spawn's expectedAgentRef:null
 			// CAS fail with "already owned by another session generation".
