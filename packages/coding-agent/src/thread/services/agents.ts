@@ -210,8 +210,10 @@ export class MainSessionBridge {
 	/** Retain the worker until `id`'s current workspace lease settles; `undefined` without a live lease. */
 	#holdWhileLeased(id: string): (() => void) | undefined {
 		const workspaces = getWorkspaceLifecycleService();
+		// Keyed check first: `list()` clones every lease, and most adoptions have none.
+		if (!workspaces.hasLiveWorkspace(id)) return undefined;
 		const lease = workspaces.list().find(item => item.agentId === id);
-		if (!lease || !workspaces.hasLiveWorkspace(id)) return undefined;
+		if (!lease) return undefined;
 		const release = this.#peer.retain?.();
 		if (!release) return undefined;
 		void workspaces.whenSettled(id, lease.generation).then(release);
