@@ -38,6 +38,8 @@ import {
 } from "../../src/task/workspace-lifecycle";
 import { parseIsolationBackend } from "../../src/task/worktree";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
+import type { ThreadId } from "../../src/thread/identity";
+import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -634,25 +636,38 @@ describe("subagent runs routed into pooled workers", () => {
 		await waitFor(() => (pool.forThread(revived.home)?.load ?? 0) === 0);
 	});
 
-	it("bridges the root's Supermemory state into a child cold-revived on a new worker", async () => {
-		const searches: string[] = [];
-		using memoryServer = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			async fetch(request) {
-				const { pathname } = new URL(request.url);
-				if (!pathname.endsWith("/search")) return Response.json({});
-				const body = (await request.json()) as { query?: string };
-				searches.push(`${pathname} ${body.query}`);
-				return Response.json({ results: [{ id: "mem-1", memory: `remembered ${SCRIPT_ID}` }] });
-			},
+	describe("Supermemory on cold revival", () => {
+		let searches: string[];
+		let memoryServer: Bun.Server<undefined>;
+
+		beforeEach(() => {
+			searches = [];
+			memoryServer = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request) {
+					const { pathname } = new URL(request.url);
+					if (!pathname.endsWith("/search")) return Response.json({});
+					const body = (await request.json()) as { query?: string };
+					searches.push(`${pathname} ${body.query}`);
+					return Response.json({ results: [{ id: "mem-1", memory: `remembered ${SCRIPT_ID}` }] });
+				},
+			});
+			settings = Settings.isolated({ ...BASE_SETTINGS, "memory.backend": "supermemory" });
 		});
-		settings = Settings.isolated({ ...BASE_SETTINGS, "memory.backend": "supermemory" });
-		const rootAgent = rootSession();
-		const apiKey = "sm-synthetic-routing-key";
-		rootAgent.setSupermemorySessionState(
-			new SupermemorySessionState({
-				session: rootAgent,
+		afterEach(() => memoryServer.stop(true));
+
+		/** A root whose Supermemory state searches `namespace` on the fake server. */
+		function memoryRoot(namespace: string): AgentSession {
+			const session = rootSession();
+			session.setSupermemorySessionState(memoryState(session, namespace));
+			return session;
+		}
+
+		function memoryState(session: AgentSession, namespace: string): SupermemorySessionState {
+			const apiKey = "sm-synthetic-routing-key";
+			return new SupermemorySessionState({
+				session,
 				client: new SupermemoryClient(memoryServer.url.origin, apiKey),
 				config: {
 					baseUrl: memoryServer.url.origin,
@@ -667,41 +682,98 @@ describe("subagent runs routed into pooled workers", () => {
 					searchMode: "hybrid",
 					recallTimeoutMs: 4_000,
 				},
-				namespace: "omp-routing",
+				namespace,
 				automatic: false,
 				agentDir: path.join(root, "supermemory"),
-			}),
-		);
-		const first = await runSubprocess(
-			runOptions("Mem", RECALL_TASK, {
-				agent: MEMORY_AGENT,
-				parentSupermemorySessionState: rootAgent.getSupermemorySessionState(),
-			}),
-		);
-		expect(first.output).toContain(`remembered ${SCRIPT_ID}`);
-		const registry = AgentRegistry.global();
-		const mirror = mirrorOf(registry.get("Mem")?.session);
-		await waitFor(() => !mirror.ircWakesPending);
-		const lifecycle = AgentLifecycleManager.global();
-		await lifecycle.park("Mem");
-		// The warm reviver ends with its worker: the next revival is cold, on a new worker.
-		pool.forThread(mirror.home)?.terminate("idle");
-		await waitFor(() => pool.forThread(mirror.home) === undefined);
-		lifecycle.setPersistedSubagentReviverFactory(
-			createPersistedSubagentReviverFactory({
-				session: rootAgent,
-				authStorage,
-				modelRegistry,
-				settings,
-				enableLsp: false,
-				eventBus,
-			}),
-			() => 0,
-		);
-		const again = await runSubagentFollowUpTurn({ id: "Mem", agent: MEMORY_AGENT, message: RECALL_TASK });
-		expect(mirrorOf(registry.get("Mem")?.session).home).not.toBe(mirror.home);
-		expect(again.output).toContain(`remembered ${SCRIPT_ID}`);
-		expect(searches).toEqual(Array(2).fill(`/ns/omp-routing/search ${RECALL_QUERY}`));
+			});
+		}
+
+		/** Spawn `Mem` under `owner`, recalling through its state, and park it; returns its worker, if on one. */
+		async function spawnAndPark(owner: AgentSession): Promise<ThreadId | undefined> {
+			const first = await runSubprocess(
+				runOptions("Mem", RECALL_TASK, {
+					agent: MEMORY_AGENT,
+					parentSupermemorySessionState: owner.getSupermemorySessionState(),
+					rootSessionId: owner.sessionManager.getSessionId(),
+				}),
+			);
+			expect(first.output).toContain(`remembered ${SCRIPT_ID}`);
+			const session = AgentRegistry.global().get("Mem")?.session;
+			await waitFor(() => !session?.ircWakesPending);
+			await AgentLifecycleManager.global().park("Mem");
+			return session instanceof RemoteAgentSession ? session.home : undefined;
+		}
+
+		/** End `home` (taking the warm reviver with it) and hand the lifecycle the cold factory of `current`. */
+		async function goCold(home: ThreadId | undefined, current: AgentSession): Promise<void> {
+			if (home) {
+				pool.forThread(home)?.terminate("idle");
+				await waitFor(() => pool.forThread(home) === undefined);
+			}
+			AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+				createPersistedSubagentReviverFactory({
+					session: current,
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					eventBus,
+				}),
+				() => 0,
+			);
+		}
+
+		it("bridges the owning root's state into a child cold-revived on a new worker", async () => {
+			const owner = memoryRoot("omp-routing");
+			const home = await spawnAndPark(owner);
+			await goCold(home, owner);
+			const again = await runSubagentFollowUpTurn({ id: "Mem", agent: MEMORY_AGENT, message: RECALL_TASK });
+			expect(mirrorOf(AgentRegistry.global().get("Mem")?.session).home).not.toBe(home);
+			expect(again.output).toContain(`remembered ${SCRIPT_ID}`);
+			expect(searches).toEqual(Array(2).fill(`/ns/omp-routing/search ${RECALL_QUERY}`));
+		});
+
+		it("never hands a child cold-revived after a switch to another root that root's state", async () => {
+			const ownerA = memoryRoot("omp-root-a");
+			const home = await spawnAndPark(ownerA);
+			// `/resume` to root B: A's parked child stays addressable by id, but B is not its owner.
+			const rootB = memoryRoot("omp-root-b");
+			await goCold(home, rootB);
+			const again = await runSubagentFollowUpTurn({ id: "Mem", agent: MEMORY_AGENT, message: RECALL_TASK });
+			expect(again.output).toContain("Supermemory backend is not initialised for this session.");
+			expect(searches).toEqual([`/ns/omp-root-a/search ${RECALL_QUERY}`]);
+		});
+
+		it("keeps a child cold-revived on the main thread on its own state across a root memory reconfiguration", async () => {
+			pool.dispose();
+			// Below the worker threshold every run and revival stays on the main thread.
+			pool = new SubagentWorkerPool({ maxWorkers: () => 1, idleMs: 600_000, worker: { initTimeoutMs: 60_000 } });
+			setSubagentWorkerPoolForTests(pool);
+			const saved = { key: Bun.env.SUPERMEMORY_API_KEY, url: Bun.env.SUPERMEMORY_BASE_URL };
+			Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-routing-key";
+			Bun.env.SUPERMEMORY_BASE_URL = memoryServer.url.origin;
+			cleanups.push(() => {
+				for (const [name, value] of [
+					["SUPERMEMORY_API_KEY", saved.key],
+					["SUPERMEMORY_BASE_URL", saved.url],
+				] as const) {
+					if (value === undefined) delete Bun.env[name];
+					else Bun.env[name] = value;
+				}
+			});
+			const owner = memoryRoot("omp-routing");
+			await spawnAndPark(owner);
+			// A restored process: the parked child has no warm reviver, only the cold factory.
+			AgentLifecycleManager.resetGlobalForTests();
+			await goCold(undefined, owner);
+			const revived = await runSubagentFollowUpTurn({ id: "Mem", agent: MEMORY_AGENT, message: RECALL_TASK });
+			expect(revived.output).toContain(`remembered ${SCRIPT_ID}`);
+
+			// A `supermemory.*` edit replaces the root's state and disposes the old one.
+			await owner.setSupermemorySessionState(memoryState(owner, "omp-reconfigured"))?.dispose();
+			const after = await runSubagentFollowUpTurn({ id: "Mem", agent: MEMORY_AGENT, message: RECALL_TASK });
+			expect(after.output).toContain(`remembered ${SCRIPT_ID}`);
+		});
 	});
 });
 

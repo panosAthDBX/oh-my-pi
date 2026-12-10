@@ -132,8 +132,9 @@ export interface PersistedReviveSpec {
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
 	/**
-	 * {@link root}'s Supermemory state, aliased by the revived agent as a fresh spawn aliases its parent's; on a
-	 * worker it crosses as main's bridged state, so the worker never reads Supermemory credentials itself.
+	 * The Supermemory state of the root that owns the agent (its recorded `rootSessionId` is {@link root}), else
+	 * `undefined`: another root's memory is never substituted. Only a revival on a worker aliases it, crossing as
+	 * main's bridged state, because a worker never opens Supermemory itself.
 	 */
 	readonly parentSupermemorySessionState: SupermemorySessionStateApi | undefined;
 }
@@ -251,7 +252,10 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
-				parentSupermemorySessionState: root.getSupermemorySessionState?.(),
+				parentSupermemorySessionState:
+					expectedRef.history?.rootSessionId === root.sessionManager.getSessionId()
+						? root.getSupermemorySessionState?.()
+						: undefined,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -527,7 +531,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
-			parentSupermemorySessionState: spec.parentSupermemorySessionState,
+			// On main the revived agent opens its own tool-only state, as before, which replacing the root's state on a
+			// settings change does not close; a worker has no state of its own, so it aliases its owner's.
+			parentSupermemorySessionState: Bun.isMainThread ? undefined : spec.parentSupermemorySessionState,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
 			toolNames: init.tools,
