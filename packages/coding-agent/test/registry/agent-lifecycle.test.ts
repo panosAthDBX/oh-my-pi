@@ -485,24 +485,38 @@ describe("AgentLifecycleManager", () => {
 		await flushAsync();
 	});
 
-	it("abandons a session still disposing for a park once the shutdown bound expires", async () => {
+	it.each([
+		{ name: "its ref unchanged", replace: false },
+		{ name: "its ref replaced since", replace: true },
+	])("abandons a session still disposing for a park once the shutdown bound expires ($name)", async ({ replace }) => {
 		// A worker-homed session whose home never answers the park's dispose: only `abandon` ends that wait.
 		const parking = gatedSessionStub();
 		const abandoned: string[] = [];
-		Object.assign(parking.session, { abandon: (reason: string) => abandoned.push(reason) });
+		Object.assign(parking.session, { abandon: () => abandoned.push("parked") });
 		const ref = registerIdleSub("parking-Sub", parking.session);
 		lifecycle.adopt("parking-Sub", { idleTtlMs: 0 }, ref);
 		const parked = lifecycle.park("parking-Sub");
 		await parking.disposing.promise;
 		// The park detached the session from its ref before awaiting the dispose.
 		expect(ref.session).toBeNull();
+		const replacement = makeSessionStub();
+		if (replace) {
+			// A roster scan or respawn takes the id while the old park still waits on its home.
+			registry.unregister("parking-Sub", ref);
+			Object.assign(replacement.session, { abandon: () => abandoned.push("replacement") });
+			lifecycle.adopt("parking-Sub", { idleTtlMs: 0 }, registerIdleSub("parking-Sub", replacement.session));
+		}
 
 		vi.useFakeTimers();
 		const disposed = lifecycle.dispose(Date.now() + 50, Date.now() + 50);
+		// Answered releases (the replacement's) finish within the bound; only then does it expire.
+		await flushAsync();
+		await flushAsync();
 		vi.advanceTimersByTime(50);
 		await disposed;
 
-		expect(abandoned).toEqual(["shutdown deadline: session teardown unanswered"]);
+		expect(abandoned).toEqual(["parked"]);
+		expect(replacement.disposeCalls()).toBe(replace ? 1 : 0);
 		parking.finish.resolve();
 		await parked;
 	});

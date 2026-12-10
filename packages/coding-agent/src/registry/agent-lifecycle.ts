@@ -900,6 +900,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 		};
 		const gatedWork: Promise<void>[] = [];
+		// A detached park of a ref that was replaced or removed since is not what `release(id)` waits on.
+		const staleParks = [...this.#parks].filter(([id, park]) => park.detached && park.ref !== this.#registry.get(id));
 		const work = [
 			...ids.map(id => {
 				const gated = gatedIds.has(id);
@@ -915,6 +917,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				if (gated) gatedWork.push(waited);
 				return waited;
 			}),
+			// Bound such a park's own dispose and abandon its own session, never the replacement's.
+			...staleParks.map(([id, park]) => bounded(id, park.promise, deadlineAt, false, false, park.session)),
 			// Their release work is owned by the explicit caller or the one-shot run; only bound and hold.
 			...inFlight.map(r => {
 				const waited = bounded(r.agentId, r.settled, workspaceDeadlineAt, true, false);
