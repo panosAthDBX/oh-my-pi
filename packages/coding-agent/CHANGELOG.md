@@ -30,6 +30,7 @@ These entries describe local customisations carried on top of upstream 19.4.11; 
 - The 60-second workspace release bound at shutdown is a referenced timer, so it fires and persists `held` even when a release waits only on work that would not keep the process alive; a worker-homed subagent whose teardown is still unanswered once every shutdown bound has elapsed has its worker ended, so nothing keeps waiting on it
 - A kept-alive isolated subagent hosted on a worker thread stays resumable in its leased checkout after it is parked (idle TTL or `task.maxIdleAgents`): its worker is kept until that workspace lease settles, instead of retiring after 60 idle seconds and taking the only reviver for the checkout with it
 - A worker-homed subagent whose park was still disposing at shutdown is also ended once every shutdown bound has elapsed, like one disposed by the shutdown itself
+- A parked subagent revived from its transcript keeps Supermemory: it aliases the main session's memory state as a fresh subagent does, so on a worker thread its `recall`/`retain`/`memory_edit` no longer report the backend as not initialised
 - Fixed an auto-prewalk arm that drops the eager todo reminder delivering pending tool-roster, `xd://`, eval-prelude, session-agent and skill notices after the user's task instead of before it
 
 ## [19.4.11] - 2026-12-10

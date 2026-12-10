@@ -25,6 +25,8 @@ import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
+import { SupermemoryClient } from "../../src/supermemory/client";
+import { SupermemorySessionState } from "../../src/supermemory/state";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { nativeWorkspace, prepareIsolationContext, runIsolatedSubprocess } from "../../src/task/isolation-runner";
@@ -55,6 +57,9 @@ const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
 /** → a `read` of `marker.txt`, relative to the session's cwd. */
 const READ_MARKER_TASK = `omp-test-scripted-read-marker-${SCRIPT_ID}`;
+/** → a `recall` for {@link RECALL_QUERY}. */
+const RECALL_TASK = `omp-test-scripted-recall-${SCRIPT_ID}`;
+const RECALL_QUERY = `routing recall ${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 
@@ -179,6 +184,8 @@ class FakeModelServer {
 			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
 		} else if (runTurn && userText.includes(READ_MARKER_TASK)) {
 			reply = { tool: "read", args: { path: "marker.txt" } };
+		} else if (runTurn && userText.includes(RECALL_TASK)) {
+			reply = { tool: "recall", args: { query: RECALL_QUERY } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -198,6 +205,9 @@ const AGENT: AgentDefinition = {
 	source: "bundled",
 	tools: ["read", "bash"],
 };
+
+/** {@link AGENT} with the memory `recall` tool. */
+const MEMORY_AGENT: AgentDefinition = { ...AGENT, tools: ["read", "bash", "recall"] };
 
 const BASE_SETTINGS = {
 	"task.agentIdleTtlMs": 0,
@@ -624,6 +634,75 @@ describe("subagent runs routed into pooled workers", () => {
 		await waitFor(() => (pool.forThread(revived.home)?.load ?? 0) === 0);
 	});
 
+	it("bridges the root's Supermemory state into a child cold-revived on a new worker", async () => {
+		const searches: string[] = [];
+		using memoryServer = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const { pathname } = new URL(request.url);
+				if (!pathname.endsWith("/search")) return Response.json({});
+				const body = (await request.json()) as { query?: string };
+				searches.push(`${pathname} ${body.query}`);
+				return Response.json({ results: [{ id: "mem-1", memory: `remembered ${SCRIPT_ID}` }] });
+			},
+		});
+		settings = Settings.isolated({ ...BASE_SETTINGS, "memory.backend": "supermemory" });
+		const rootAgent = rootSession();
+		const apiKey = "sm-synthetic-routing-key";
+		rootAgent.setSupermemorySessionState(
+			new SupermemorySessionState({
+				session: rootAgent,
+				client: new SupermemoryClient(memoryServer.url.origin, apiKey),
+				config: {
+					baseUrl: memoryServer.url.origin,
+					apiKey,
+					namespace: undefined,
+					scoping: "global",
+					autoRecall: false,
+					autoRetain: false,
+					retainEveryNTurns: 1,
+					recallLimit: 5,
+					threshold: 0.5,
+					searchMode: "hybrid",
+					recallTimeoutMs: 4_000,
+				},
+				namespace: "omp-routing",
+				automatic: false,
+				agentDir: path.join(root, "supermemory"),
+			}),
+		);
+		const first = await runSubprocess(
+			runOptions("Mem", RECALL_TASK, {
+				agent: MEMORY_AGENT,
+				parentSupermemorySessionState: rootAgent.getSupermemorySessionState(),
+			}),
+		);
+		expect(first.output).toContain(`remembered ${SCRIPT_ID}`);
+		const registry = AgentRegistry.global();
+		const mirror = mirrorOf(registry.get("Mem")?.session);
+		await waitFor(() => !mirror.ircWakesPending);
+		const lifecycle = AgentLifecycleManager.global();
+		await lifecycle.park("Mem");
+		// The warm reviver ends with its worker: the next revival is cold, on a new worker.
+		pool.forThread(mirror.home)?.terminate("idle");
+		await waitFor(() => pool.forThread(mirror.home) === undefined);
+		lifecycle.setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: rootAgent,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			}),
+			() => 0,
+		);
+		const again = await runSubagentFollowUpTurn({ id: "Mem", agent: MEMORY_AGENT, message: RECALL_TASK });
+		expect(mirrorOf(registry.get("Mem")?.session).home).not.toBe(mirror.home);
+		expect(again.output).toContain(`remembered ${SCRIPT_ID}`);
+		expect(searches).toEqual(Array(2).fill(`/ns/omp-routing/search ${RECALL_QUERY}`));
+	});
 });
 
 async function git(cwd: string, args: string[]): Promise<void> {

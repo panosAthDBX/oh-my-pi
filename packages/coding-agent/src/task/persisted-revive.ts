@@ -37,6 +37,7 @@ import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SupermemorySessionStateApi } from "../supermemory/state";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
@@ -130,6 +131,11 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/**
+	 * {@link root}'s Supermemory state, aliased by the revived agent as a fresh spawn aliases its parent's; on a
+	 * worker it crosses as main's bridged state, so the worker never reads Supermemory credentials itself.
+	 */
+	readonly parentSupermemorySessionState: SupermemorySessionStateApi | undefined;
 }
 
 /**
@@ -245,6 +251,7 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				parentSupermemorySessionState: root.getSupermemorySessionState?.(),
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -520,6 +527,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
+			parentSupermemorySessionState: spec.parentSupermemorySessionState,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
 			toolNames: init.tools,
