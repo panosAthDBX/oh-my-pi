@@ -5,6 +5,20 @@
 ### Added
 
 - Added the `supermemory` memory backend (Supermemory v5): automatic recall and retention, `recall`/`retain`/`learn`/`memory_edit` and `read memory://<id>`; explicit `retain`/`learn` writes are queued for retry when the server is unreachable ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
+- Added the plugin host companion `ctx.workspaceLifecycle` (apiVersion 1): isolated-workspace leases, explicit gated release and release gates. A gate hold, a failed capture or a failed teardown keeps (holds) the workspace instead of removing it, and a stale generation or a reused slot holds rather than deletes
+- Added the task `baseline` field (flat or per `tasks[]` item): the commit-ish an isolated spawn starts from exactly (implies `isolated`); an unresolvable baseline fails the spawn instead of copying the working tree, and an ovnfs checkout moved to an explicit baseline is diffed against a fresh baseline rather than its capture
+
+### Changed
+
+- A finished kept-alive isolated subagent can be messaged while its workspace lease is live; an aborted isolated subagent is never offered as resumable
+
+### Fixed
+
+- Session teardown waits up to 60 seconds (from teardown start) for an agent whose isolated workspace release runs plugin gates, and holds a signal exit open only for those; a lease still unsettled at that bound is persisted `held` and never removed afterwards. Ungated isolated releases keep upstream's signal-exit cleanup ([#18519](https://github.com/can1357/oh-my-pi/issues/18519))
+- Workspace-lifecycle plugin gates and lease inventory include nested worker-owned isolated tasks; a dead worker holds its workspace rather than silently losing ownership. Each extension's `ctx.workspaceLifecycle` is bound to that extension, so a gate the same extension registers on main and in worker threads runs once per release; a gate from an extension only a worker loaded still runs, and another thread's registration takes over when the running one unsubscribes or its worker exits
+- Isolated workspaces remain protected when their lease changes during release gates or persistence, and reused workspace slots keep the newest ownership record
+- `worktree.onExit` removal of a session-owned worktree, `force` included, runs the workspace-lifecycle release gates first and keeps the worktree when a gate holds or fails, when the gates do not finish within the 60-second workspace release bound (shared by all worktrees of one exit), when the worktree changed while they ran, or while an unreleased isolated task workspace forked from it exists. The hold is persisted as a `held` workspace lease in the source repository's git dir (`.git/omp-session-worktrees/<name>/.omp-workspace-lease.json`), never inside the worktree; without gates or dependent workspaces it removes as before
+- ovnfs lifecycle leases retain the separate ownership record path and report failed checkout cleanup as a hold
 
 ## [19.6.1] - 2026-12-14
 
