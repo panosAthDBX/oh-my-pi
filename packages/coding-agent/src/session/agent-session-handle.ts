@@ -192,10 +192,10 @@ export interface AgentSessionHandle {
 	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 	/**
 	 * Teardown past its deadline: fail whatever this session still owes from its home thread (a worker-homed
-	 * mirror whose home never closed it ends its worker, rejecting the calls awaiting it), so nothing waits on it
-	 * any longer.
+	 * mirror whose home never closed it ends its worker, rejecting the calls awaiting it; one whose home closed it
+	 * persists the workspace leases that worker still owns as held), so nothing waits on it any longer.
 	 */
-	abandon?(reason: string): void;
+	abandon?(reason: string): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */
