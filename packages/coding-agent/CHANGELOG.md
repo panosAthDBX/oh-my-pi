@@ -21,6 +21,7 @@
 - ovnfs lifecycle leases retain the separate ownership record path and report failed checkout cleanup as a hold
 - The 60-second workspace release bound at shutdown is a referenced timer, so it fires and persists `held` even when a release waits only on work that would not keep the process alive; a worker-homed subagent whose teardown is still unanswered once every shutdown bound has elapsed has its worker ended, so the process can still exit
 - A kept-alive isolated subagent hosted on a worker thread stays resumable in its leased checkout after it is parked (idle TTL or `task.maxIdleAgents`): its worker is kept until that workspace lease settles, instead of retiring after 60 idle seconds and taking the only reviver for the checkout with it
+- A worker-homed subagent whose park was still disposing at shutdown is also ended once every shutdown bound has elapsed, like one disposed by the shutdown itself
 
 ## [19.6.1] - 2026-12-14
 
