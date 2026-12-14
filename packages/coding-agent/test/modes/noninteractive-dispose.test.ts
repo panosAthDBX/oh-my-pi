@@ -105,13 +105,17 @@ describe("print mode shutdown (#11498)", () => {
 				},
 			},
 		);
-		spyOn(postmortem, "register").mockImplementation((_id, callback) => {
+		let registration: postmortem.CleanupRegistrationOptions | undefined;
+		spyOn(postmortem, "register").mockImplementation((_id, callback, options) => {
 			signalCallback = callback;
+			registration = options;
 			return () => {};
 		});
 		spyOn(process.stderr, "write").mockReturnValue(true);
 		expect(await runPrintMode(aborted, { mode: "text", initialMessage: "go" })).toBe(0);
 
 		expect(disposeReason).toBe(postmortem.Reason.SIGTERM);
+		// Stock signal deadline: only gated workspace releases extend a signal exit (agent-lifecycle dispose).
+		expect(registration?.deadlineMs).toBeUndefined();
 	});
 });
