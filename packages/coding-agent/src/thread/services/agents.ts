@@ -9,9 +9,10 @@
  *   a worker opens are tracked and dropped when it dies.
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
- *   and retains the worker while any is open or a command main awaits on one
- *   is in flight, until the agent lifecycle stops waiting at its teardown
- *   deadline), and the worker's peer handles
+ *   and retains the worker while any is open, a command main awaits on one
+ *   is in flight (until the agent lifecycle stops waiting at its teardown
+ *   deadline), or an adopted agent's isolated workspace lease is live), and
+ *   the worker's peer handles
  *   read and command sessions homed elsewhere through it.
  * - on worker death: adoptions carrying that worker's revivers are dropped
  *   (the next `ensureLive` cold-revives through the persisted factory), the
@@ -27,6 +28,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
 import { type AdoptOptions, type AgentReviver, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
+import { getWorkspaceLifecycleService } from "../../task/workspace-lifecycle";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
@@ -194,6 +196,11 @@ export class MainSessionBridge {
 	 * (and its idle shutdown off) while they run: main awaits the release hook after the agent's
 	 * session closed and gave up its own hold. A hook of main's own that came back through the
 	 * link runs here and needs no hold. The record is dropped when the adoption lets go of the reviver.
+	 *
+	 * An agent with a live isolated workspace lease also holds the worker until that exact lease
+	 * settles or the reviver is dropped: the warm reviver is its only way back into the leased
+	 * checkout (the persisted factory refuses isolated transcripts), so a park (idle TTL or the
+	 * idle-agent cap) must not let an idle worker retire and take the reviver with it.
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
 		const peer = this.#peer;
@@ -208,15 +215,28 @@ export class MainSessionBridge {
 		const entry = { lifecycle, id, revive: heldRevive };
 		this.#revivers.add(entry);
 		const revivers = this.#revivers;
+		const releaseLeaseHold = this.#holdWhileLeased(id);
 		const onReviverDropped = opts.onReviverDropped;
 		return {
 			...held,
 			revive: heldRevive,
 			onReviverDropped: () => {
 				revivers.delete(entry);
+				releaseLeaseHold?.();
 				onReviverDropped?.();
 			},
 		};
+	}
+
+	/** Retain the worker until `id`'s current workspace lease settles; `undefined` without a live lease. */
+	#holdWhileLeased(id: string): (() => void) | undefined {
+		const workspaces = getWorkspaceLifecycleService();
+		const lease = workspaces.list().find(item => item.agentId === id);
+		if (!lease || !workspaces.hasLiveWorkspace(id)) return undefined;
+		const release = this.#peer.retain?.();
+		if (!release) return undefined;
+		void workspaces.whenSettled(id, lease.generation).then(release);
+		return release;
 	}
 
 	/**
