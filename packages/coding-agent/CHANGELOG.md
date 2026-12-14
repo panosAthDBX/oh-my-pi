@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `supermemory` memory backend (Supermemory v5): automatic recall and retention, `recall`/`retain`/`learn`/`memory_edit` and `read memory://<id>`; explicit `retain`/`learn` writes are queued for retry when the server is unreachable ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
