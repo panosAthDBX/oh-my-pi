@@ -1,5 +1,5 @@
 /**
- * Run a debug action (CPU profile, report bundle, memory stats) on a live omp process from another terminal.
+ * Run a debug action (CPU profile, report bundle, memory stats, heap snapshot) on a live omp process from another terminal.
  */
 
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
@@ -13,7 +13,7 @@ export default class Debug extends Command {
 	static args = {
 		action: Args.string({
 			description:
-				"profile (main thread + every subagent worker), report (the /debug dump bundle), or memory (memory stats + bundle)",
+				"profile (main thread + every subagent worker), report (the /debug dump bundle), memory (memory stats + bundle), or heap (main-thread V8 heap snapshot; holds credentials, keep it local)",
 			required: true,
 			options: [...DEBUG_ACTIONS],
 		}),
@@ -23,7 +23,7 @@ export default class Debug extends Command {
 	static flags = {
 		seconds: Flags.integer({ char: "s", description: "Profile length in seconds (profile; default 10, max 600)" }),
 		timeout: Flags.integer({
-			description: "Seconds to wait for the result (default: 60, plus the profile length for profile)",
+			description: "Seconds to wait for the result (default: 60, plus the profile length for profile; 900 for heap)",
 		}),
 		json: Flags.boolean({ char: "j", description: "Print the raw result record as JSON" }),
 	};
@@ -33,6 +33,7 @@ export default class Debug extends Command {
 		"omp debug profile 12345 --seconds 3",
 		"omp debug report 12345",
 		"omp debug memory 12345 --json",
+		"omp debug heap 12345",
 	];
 
 	async run(): Promise<void> {
