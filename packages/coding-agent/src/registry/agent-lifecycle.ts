@@ -896,9 +896,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			{ once: true },
 		);
 		const agentDeadline = holdUntil === deadlineAt ? deadline : expiryAt(deadlineAt);
+		/** Sessions whose release outlived its bound; abandoned once every bound has run out (see below). */
+		const expired = new Set<AgentSessionHandle>();
 		/**
-		 * Wait for `work` until `timeout`; on expiry keep an owned release reachable, hold a gated lease, then abandon
-		 * the session's home so calls it never answered reject instead of keeping the process waiting on them.
+		 * Wait for `work` until `timeout`; on expiry keep an owned release reachable, hold a gated lease, and mark
+		 * the session for abandoning, so calls its home never answered reject instead of holding the process.
 		 */
 		const bounded = async (
 			id: string,
@@ -915,7 +917,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				if (timeout.aborted) {
 					if (owned) trackLateCleanup(work, { id, resource: "adopted-agent" });
 					if (gated) await workspaces.holdAtShutdown(id, SHUTDOWN_HOLD_REASON);
-					session?.abandon?.(SHUTDOWN_ABANDON_REASON);
+					if (session) expired.add(session);
 				}
 				logger.warn("Agent cleanup exceeded its deadline", {
 					id,
@@ -956,6 +958,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		} finally {
 			cancelSignalHold?.();
 			for (const timer of timers) timer.unref();
+			// Only now: abandoning a worker-homed session ends its whole worker, which may also home a gated release
+			// still inside its longer workspace bound. Its held write above already landed or settled.
+			for (const session of expired) session.abandon?.(SHUTDOWN_ABANDON_REASON);
 		}
 		this.#revivals.clear();
 		this.#parks.clear();
