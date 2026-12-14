@@ -873,12 +873,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// Snapshot before releasing: the releases below move their own leases to `releasing`.
 		const gatedIds = new Set(ids.filter(id => workspaces.hasGatedRelease(id)));
 		const inFlight = workspaces.inFlightGatedReleases().filter(r => !ids.includes(r.agentId));
+		const gatedPending = gatedIds.size > 0 || inFlight.length > 0;
 		// A gated release may run until its workspace bound: worker holds last that long too.
-		const holdUntil =
-			gatedIds.size > 0 || inFlight.length > 0 ? Math.max(deadlineAt, workspaceDeadlineAt) : deadlineAt;
+		const holdUntil = gatedPending ? Math.max(deadlineAt, workspaceDeadlineAt) : deadlineAt;
 		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
-		// them asked for, when that dispose's own deadline fires. The waits below end on the same
-		// signal, so the holds drop in the dispatch that ends them.
+		// them asked for, when that dispose's own deadline fires. A wait that ends on that same
+		// deadline uses its signal, so the holds drop in the dispatch that ends it.
 		this.#teardownAt = Math.max(this.#teardownAt, holdUntil);
 		// Ref'd timers, not `AbortSignal.timeout`: a release waiting only on unref'd work must still expire and
 		// hold its lease rather than let the loop drain (stdin EOF in RPC mode) with the lease left as it was.
@@ -899,6 +899,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			{ once: true },
 		);
 		const agentDeadline = holdUntil === deadlineAt ? deadline : expiryAt(deadlineAt);
+		// Gated releases are decided at the workspace deadline itself, even when the agent deadline (and so the
+		// worker holds) runs later: past it a lease is held, never removed.
+		const workspaceDeadline =
+			!gatedPending || holdUntil === workspaceDeadlineAt ? deadline : expiryAt(workspaceDeadlineAt);
 		/** Sessions whose release outlived its bound; abandoned once every bound has run out (see below). */
 		const expired = new Set<AgentSessionHandle>();
 		/**
@@ -942,7 +946,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				const park = this.#parks.get(id);
 				const session = ref?.session ?? (park?.detached && park.ref === ref ? park.session : undefined);
 				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
-				const waited = bounded(id, release, gated ? deadline : agentDeadline, gated, true, session);
+				const waited = bounded(id, release, gated ? workspaceDeadline : agentDeadline, gated, true, session);
 				if (gated) gatedWork.push(waited);
 				return waited;
 			}),
@@ -950,7 +954,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			...staleParks.map(([id, park]) => bounded(id, park.promise, agentDeadline, false, false, park.session)),
 			// Their release work is owned by the explicit caller or the one-shot run; only bound and hold.
 			...inFlight.map(r => {
-				const waited = bounded(r.agentId, r.settled, deadline, true, false);
+				const waited = bounded(r.agentId, r.settled, workspaceDeadline, true, false);
 				gatedWork.push(waited);
 				return waited;
 			}),
