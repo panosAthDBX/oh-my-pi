@@ -34,6 +34,7 @@ These entries describe local customisations carried on top of upstream 19.4.11; 
 - A worker-homed subagent whose park was still disposing at shutdown is also ended once every shutdown bound has elapsed, like one disposed by the shutdown itself
 - A parked subagent revived from its transcript on a worker thread keeps Supermemory: it aliases the memory state of the main session that owns it, so its `recall`/`retain`/`memory_edit` no longer report the backend as not initialised. A subagent of another main session (after `/resume`) is never given the current session's memory
 - Fixed an auto-prewalk arm that drops the eager todo reminder delivering pending tool-roster, `xd://`, eval-prelude, session-agent and skill notices after the user's task instead of before it
+- A session that spawns many isolated subagents no longer grows by each one's workspace snapshot (its staged, unstaged and untracked changes when it started): a finished, parked or released isolated run keeps the snapshot on disk beside its workspace instead of in memory, and no longer holds on to its launch request
 
 ## [19.4.11] - 2026-12-10
 

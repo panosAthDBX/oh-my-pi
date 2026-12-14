@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import {
@@ -358,32 +358,64 @@ interface RunChanges {
 	headCommit?: string;
 }
 
+/** Holds, in a workspace's base dir, the baseline its run's changes are read against (see {@link spillBaseline}). */
+const BASELINE_SPILL_FILE = ".omp-isolation-baseline.json";
+
+/** Reader of a spilled baseline. Module-level, so the reader's scope holds `file` alone. */
+function spilledBaseline(file: string): () => Promise<WorktreeBaseline> {
+	return () => Bun.file(file).json();
+}
+
+/**
+ * Write `baseline` to `file` and return its reader, so a run kept leased or alive until release does not hold
+ * the snapshot (staged and unstaged diffs plus every untracked byte, up to the budget per repo) in memory.
+ * A failed write keeps the baseline in memory instead of failing the run.
+ */
+async function spillBaseline(file: string, baseline: WorktreeBaseline): Promise<() => Promise<WorktreeBaseline>> {
+	try {
+		await Bun.write(file, JSON.stringify(baseline), { createPath: false });
+		return spilledBaseline(file);
+	} catch (error) {
+		logger.warn("isolation baseline spill failed; keeping it in memory", {
+			file,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return async () => baseline;
+	}
+}
+
 /**
  * Read `workspace`'s changes. A workspace that keeps its own starting state
  * ({@link IsolationWorkspace.start}) needs nothing taken now, unless `fromStart`
  * is false (the checkout was moved off that state); any other gets its baseline
- * captured before the run begins.
+ * captured before the run begins. Either baseline is kept in `spillFile`.
  */
-async function trackChanges(workspace: IsolationWorkspace, repoRoot: string, fromStart: boolean): Promise<RunChanges> {
+async function trackChanges(
+	workspace: IsolationWorkspace,
+	repoRoot: string,
+	fromStart: boolean,
+	spillFile: string,
+): Promise<RunChanges> {
 	const start = fromStart ? workspace.start : undefined;
 	if (!start) {
-		const baseline = await captureIsolationBaseline(workspace.dir, repoRoot);
+		const captured = await captureIsolationBaseline(workspace.dir, repoRoot);
+		const baseline = await spillBaseline(spillFile, captured);
 		return {
-			delta: () => captureDeltaPatch(workspace.dir, baseline),
-			baseline: async () => baseline,
-			headCommit: baseline.root.headCommit,
+			delta: async () => captureDeltaPatch(workspace.dir, await baseline()),
+			baseline,
+			headCommit: captured.root.headCommit,
 		};
 	}
-	let pending: Promise<WorktreeBaseline> | undefined;
-	const baseline = (): Promise<WorktreeBaseline> => {
-		const read =
-			pending ??
-			start.baseline().catch((err: unknown) => {
+	let pending: Promise<() => Promise<WorktreeBaseline>> | undefined;
+	const baseline = async (): Promise<WorktreeBaseline> => {
+		pending ??= start.baseline().then(
+			read => spillBaseline(spillFile, read),
+			(err: unknown) => {
 				pending = undefined;
 				throw err;
-			});
-		pending = read;
-		return read;
+			},
+		);
+		return (await pending)();
 	};
 	return {
 		delta: async () => {
@@ -547,6 +579,217 @@ function renderIsolationError(context: IsolationErrorContext): string {
 }
 
 /**
+ * The capture and teardown of one isolated run, and the state they share with the run. It outlives the run:
+ * the workspace lease holds {@link releaseIsolation} until the lease settles, and the agent lifecycle holds
+ * it for a kept-alive run until release, so it keeps only what release reads. Like the warm reviver, it is
+ * built outside the run's async body: JSC keeps an async function's parameters in the scope of every closure
+ * its body creates, and the run options hold the whole request (failure builder, base options and their
+ * progress callback).
+ */
+class IsolationTeardown {
+	workspace: IsolationWorkspace | undefined;
+	changes: RunChanges | undefined;
+	/** Lease generation; set once the workspace is registered with the lifecycle host. */
+	generation: string | undefined;
+	/** Fingerprint of the delta already handed to the caller at run end; release only re-captures on change. */
+	handedOff: bigint | number | undefined;
+	/** The run's executor cleanup deferred past its deadline (owner jobs, shutdown hooks). */
+	deferredCleanup: Promise<void> | undefined;
+	/** The run's IRC wake hold, released only once the run-end capture is done. */
+	releaseIrcWakes: (() => void) | undefined;
+	/** The workspace is kept (see {@link retain}); nothing removes it. */
+	retained = false;
+	readonly #lifecycle = getWorkspaceLifecycleService();
+	readonly #agentId: string;
+	readonly #artifactsDir: string;
+	readonly #description: string | undefined;
+	readonly #onBaseRelease: (() => Promise<void>) | undefined;
+	#baseReleasePromise: Promise<void> | undefined;
+	#cleanupPromise: Promise<void> | undefined;
+	#releasePromise: Promise<void> | undefined;
+
+	constructor(
+		agentId: string,
+		artifactsDir: string,
+		description: string | undefined,
+		onBaseRelease: (() => Promise<void>) | undefined,
+	) {
+		this.#agentId = agentId;
+		this.#artifactsDir = artifactsDir;
+		this.#description = description;
+		this.#onBaseRelease = onBaseRelease;
+	}
+
+	/** {@link releaseIsolation} started: it owns the workspace's capture and cleanup. */
+	get releasing(): boolean {
+		return this.#releasePromise !== undefined;
+	}
+
+	readonly deferIrcWakeRelease = (release: () => void): void => {
+		this.releaseIrcWakes = release;
+	};
+
+	readonly releaseBase = (): Promise<void> => {
+		this.#baseReleasePromise ??= this.#onBaseRelease?.() ?? Promise.resolve();
+		return this.#baseReleasePromise;
+	};
+
+	/** Keep the workspace under a unique `.retained-*` sibling and settle the lease as held. */
+	async retain(isolation: IsolationWorkspace, holdReason: string): Promise<RetainedWorkspace> {
+		this.retained = true;
+		const assertOwnership = (): void => {
+			const generation = this.generation;
+			if (!generation) return;
+			const baseDir = path.resolve(isolation.baseDir ?? path.dirname(isolation.dir));
+			const successor = this.#lifecycle
+				.list()
+				.find(lease => lease.generation !== generation && path.resolve(lease.baseDir) === baseDir);
+			if (successor) {
+				throw new Error(`Workspace slot now belongs to lease ${successor.generation}; left in place: ${baseDir}`);
+			}
+		};
+		assertOwnership();
+		const retained = await isolation.retain(assertOwnership);
+		const baseDir = retained.baseDir ?? path.dirname(retained.dir);
+		// Nothing reads the run's changes from a kept workspace again.
+		await fs.rm(path.join(baseDir, BASELINE_SPILL_FILE), { force: true }).catch(() => undefined);
+		if (this.generation) {
+			this.#lifecycle.update(this.#agentId, this.generation, {
+				state: "held",
+				holdReason,
+				workspaceDir: retained.dir,
+				baseDir,
+				retainedDir: retained.dir,
+			});
+		}
+		return retained;
+	}
+
+	readonly cleanupHandle = (): Promise<void> => {
+		this.#cleanupPromise ??= (async () => {
+			await this.releaseBase();
+			const workspace = this.workspace;
+			if (!workspace || this.retained) return;
+			// Teardown only after every release gate passes; a hold keeps the workspace.
+			const hold = this.generation ? await this.#lifecycle.runGates(this.#agentId, this.generation) : undefined;
+			if (hold) {
+				await this.retain(workspace, hold);
+				return;
+			}
+			try {
+				await workspace.cleanup();
+			} catch (err) {
+				await this.retain(workspace, err instanceof Error ? err.message : String(err));
+				return;
+			}
+			if (this.generation) this.#lifecycle.update(this.#agentId, this.generation, { state: "released" });
+		})();
+		return this.#cleanupPromise;
+	};
+
+	readonly releaseIsolation = (): Promise<void> => {
+		if (this.#releasePromise) return this.#releasePromise;
+		const releasePromise = (async () => {
+			// Owner jobs/shutdown hooks may still write the workspace; capture after they drain.
+			await this.deferredCleanup?.catch(() => undefined);
+			const isolation = this.workspace;
+			const changes = this.changes;
+			if (!isolation || !changes || this.retained) {
+				await this.cleanupHandle();
+				return;
+			}
+			try {
+				let capture: IsolationPatchCapture;
+				try {
+					capture = await writeIsolationPatch(changes, this.#artifactsDir, this.#agentId);
+				} catch (captureErr) {
+					const message = captureErr instanceof Error ? captureErr.message : String(captureErr);
+					const retained = await this.retain(isolation, `capture failed: ${message}`);
+					throw new Error(
+						renderIsolationError({
+							kind: "patch-capture-failed",
+							message,
+							retainedDir: retained.dir,
+							sidecarMissing: !retained.sidecarOk,
+						}),
+					);
+				}
+				const patchResult = capture.artifacts;
+				AgentRegistry.global().setHistory(this.#agentId, {
+					patchPath: patchResult.patchPath,
+					nestedPatchPaths: patchResult.nestedPatchPaths,
+				});
+				if (this.generation) {
+					this.#lifecycle.update(this.#agentId, this.generation, {
+						capture: { patchPath: patchResult.patchPath, nestedPatchPaths: patchResult.nestedPatchPaths },
+					});
+				}
+				// Nothing changed since the run-end capture the caller already
+				// merged or applied: a branch now would only duplicate that work.
+				if (capture.fingerprint === this.handedOff) return;
+				let commitResult: CommitToBranchResult | null;
+				try {
+					commitResult = await commitToBranch(
+						isolation.dir,
+						await changes.baseline(),
+						this.#agentId,
+						this.#description,
+						undefined,
+						capture.delta,
+					);
+				} catch (commitErr) {
+					// The patch is on disk, but the workspace still holds the only
+					// copy of any commits; keep it rather than reporting success.
+					await this.retain(
+						isolation,
+						`branch commit failed: ${commitErr instanceof Error ? commitErr.message : String(commitErr)}`,
+					);
+					throw commitErr;
+				}
+				AgentRegistry.global().setHistory(this.#agentId, {
+					patchPath: patchResult.patchPath,
+					branchName: commitResult?.branchName,
+					nestedPatchPaths: patchResult.nestedPatchPaths,
+				});
+				if (this.generation) {
+					this.#lifecycle.update(this.#agentId, this.generation, {
+						capture: {
+							patchPath: patchResult.patchPath,
+							branchName: commitResult?.branchName,
+							nestedPatchPaths: patchResult.nestedPatchPaths,
+						},
+					});
+				}
+			} finally {
+				await this.cleanupHandle();
+			}
+		})();
+		this.#releasePromise = releasePromise;
+		// Session teardown has only a short grace period. Once the session has
+		// stopped, let a signal exit wait for the final capture and backend stop
+		// rather than abandoning a large sandbox when that grace period expires.
+		const unregister = postmortem.register(`isolation-release:${this.#agentId}`, () => releasePromise, {
+			exitOnly: true,
+			deadlineMs: 120_000,
+			waitMessage: "Finishing isolated task cleanup",
+		});
+		void releasePromise.then(unregister, unregister);
+		return releasePromise;
+	};
+}
+
+/** An isolated run's `onCleanupDeferred`: note the deferral for release, then pass it to the caller's own. */
+function recordCleanupDeferred(
+	teardown: IsolationTeardown,
+	next: ((completion: Promise<void>) => void) | undefined,
+): (completion: Promise<void>) => void {
+	return completion => {
+		teardown.deferredCleanup = completion;
+		next?.(completion);
+	};
+}
+
+/**
  * Run a subagent inside an isolation worktree and capture its changes.
  *
  * Branch mode: on success, commits the diff onto `omp/task/${agentId}` and
@@ -573,17 +816,12 @@ function renderIsolationError(context: IsolationErrorContext): string {
  * sibling and its path is named in the resulting error.
  */
 export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<SingleResult> {
-	let changes: RunChanges | undefined;
-	/** Fingerprint of the delta already handed to the caller at run end; release only re-captures on change. */
-	let handedOff: bigint | number | undefined;
-	let workspace: IsolationWorkspace | undefined;
-	let deferredCleanup: Promise<void> | undefined;
-	let retainWorkspace = false;
-	let baseReleasePromise: Promise<void> | undefined;
-	let cleanupPromise: Promise<void> | undefined;
-	let releasePromise: Promise<void> | undefined;
-	/** The run's IRC wake hold, released only once the run-end capture is done. */
-	let releaseIrcWakes: (() => void) | undefined;
+	const teardown = new IsolationTeardown(
+		opts.agentId,
+		opts.artifactsDir,
+		opts.description,
+		opts.baseOptions.onRelease,
+	);
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
 	const refusal = (): SingleResult => ({
@@ -591,41 +829,9 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		isolated: true,
 	});
 	const lifecycle = getWorkspaceLifecycleService();
-	/** Lease generation; set once the workspace is registered with the lifecycle host. */
-	let generation: string | undefined;
-	const releaseBase = (): Promise<void> => {
-		baseReleasePromise ??= opts.baseOptions.onRelease?.() ?? Promise.resolve();
-		return baseReleasePromise;
-	};
-	/** Keep the workspace under a unique `.retained-*` sibling and settle the lease as held. */
-	const retain = async (isolation: IsolationWorkspace, holdReason: string): Promise<RetainedWorkspace> => {
-		retainWorkspace = true;
-		const assertOwnership = (): void => {
-			if (!generation) return;
-			const baseDir = path.resolve(isolation.baseDir ?? path.dirname(isolation.dir));
-			const successor = lifecycle
-				.list()
-				.find(lease => lease.generation !== generation && path.resolve(lease.baseDir) === baseDir);
-			if (successor) {
-				throw new Error(`Workspace slot now belongs to lease ${successor.generation}; left in place: ${baseDir}`);
-			}
-		};
-		assertOwnership();
-		const retained = await isolation.retain(assertOwnership);
-		if (generation) {
-			lifecycle.update(opts.agentId, generation, {
-				state: "held",
-				holdReason,
-				workspaceDir: retained.dir,
-				baseDir: retained.baseDir ?? path.dirname(retained.dir),
-				retainedDir: retained.dir,
-			});
-		}
-		return retained;
-	};
 	const remember = (result: SingleResult): SingleResult => {
-		if (generation) {
-			lifecycle.update(opts.agentId, generation, {
+		if (teardown.generation) {
+			lifecycle.update(opts.agentId, teardown.generation, {
 				capture: {
 					patchPath: result.patchPath,
 					branchName: result.branchName,
@@ -634,113 +840,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			});
 		}
 		return rememberAgentArtifacts(result);
-	};
-	const cleanupHandle = (): Promise<void> => {
-		cleanupPromise ??= (async () => {
-			await releaseBase();
-			if (!workspace || retainWorkspace) return;
-			// Teardown only after every release gate passes; a hold keeps the workspace.
-			const hold = generation ? await lifecycle.runGates(opts.agentId, generation) : undefined;
-			if (hold) {
-				await retain(workspace, hold);
-				return;
-			}
-			try {
-				await workspace.cleanup();
-			} catch (err) {
-				await retain(workspace, err instanceof Error ? err.message : String(err));
-				return;
-			}
-			if (generation) lifecycle.update(opts.agentId, generation, { state: "released" });
-		})();
-		return cleanupPromise;
-	};
-	const releaseIsolation = (): Promise<void> => {
-		if (releasePromise) return releasePromise;
-		releasePromise = (async () => {
-			// Owner jobs/shutdown hooks may still write the workspace; capture after they drain.
-			await deferredCleanup?.catch(() => undefined);
-			if (!workspace || !changes || retainWorkspace) {
-				await cleanupHandle();
-				return;
-			}
-			const isolation = workspace;
-			try {
-				let capture: IsolationPatchCapture;
-				try {
-					capture = await writeIsolationPatch(changes, opts.artifactsDir, opts.agentId);
-				} catch (captureErr) {
-					const message = captureErr instanceof Error ? captureErr.message : String(captureErr);
-					const retained = await retain(isolation, `capture failed: ${message}`);
-					throw new Error(
-						renderIsolationError({
-							kind: "patch-capture-failed",
-							message,
-							retainedDir: retained.dir,
-							sidecarMissing: !retained.sidecarOk,
-						}),
-					);
-				}
-				const patchResult = capture.artifacts;
-				AgentRegistry.global().setHistory(opts.agentId, {
-					patchPath: patchResult.patchPath,
-					nestedPatchPaths: patchResult.nestedPatchPaths,
-				});
-				if (generation) {
-					lifecycle.update(opts.agentId, generation, {
-						capture: { patchPath: patchResult.patchPath, nestedPatchPaths: patchResult.nestedPatchPaths },
-					});
-				}
-				// Nothing changed since the run-end capture the caller already
-				// merged or applied: a branch now would only duplicate that work.
-				if (capture.fingerprint === handedOff) return;
-				let commitResult: CommitToBranchResult | null;
-				try {
-					commitResult = await commitToBranch(
-						isolation.dir,
-						await changes.baseline(),
-						opts.agentId,
-						opts.description,
-						undefined,
-						capture.delta,
-					);
-				} catch (commitErr) {
-					// The patch is on disk, but the workspace still holds the only
-					// copy of any commits; keep it rather than reporting success.
-					await retain(
-						isolation,
-						`branch commit failed: ${commitErr instanceof Error ? commitErr.message : String(commitErr)}`,
-					);
-					throw commitErr;
-				}
-				AgentRegistry.global().setHistory(opts.agentId, {
-					patchPath: patchResult.patchPath,
-					branchName: commitResult?.branchName,
-					nestedPatchPaths: patchResult.nestedPatchPaths,
-				});
-				if (generation) {
-					lifecycle.update(opts.agentId, generation, {
-						capture: {
-							patchPath: patchResult.patchPath,
-							branchName: commitResult?.branchName,
-							nestedPatchPaths: patchResult.nestedPatchPaths,
-						},
-					});
-				}
-			} finally {
-				await cleanupHandle();
-			}
-		})();
-		// Session teardown has only a short grace period. Once the session has
-		// stopped, let a signal exit wait for the final capture and backend stop
-		// rather than abandoning a large sandbox when that grace period expires.
-		const unregister = postmortem.register(`isolation-release:${opts.agentId}`, () => releasePromise, {
-			exitOnly: true,
-			deadlineMs: 120_000,
-			waitMessage: "Finishing isolated task cleanup",
-		});
-		void releasePromise.then(unregister, unregister);
-		return releasePromise;
 	};
 	try {
 		// The workspace slot is keyed by the id, and an agent holding the id owns the
@@ -756,18 +855,24 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		// never fall back to a copy of the root working tree.
 		const explicitCommit =
 			opts.baseline === undefined ? undefined : await resolveBaselineCommit(opts.context.repoRoot, opts.baseline);
-		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
+		const workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
+		teardown.workspace = workspace;
 		const isolationDir = workspace.dir;
 		if (explicitCommit) await materializeBaselineCommit(isolationDir, explicitCommit, opts.baseline ?? "");
+		const baseDir = workspace.baseDir ?? path.dirname(isolationDir);
 		// An explicit baseline moves the checkout off the state it opened in (an
 		// ovnfs capture), so the run's changes are read against a fresh baseline.
-		const runChanges = await trackChanges(workspace, opts.context.repoRoot, explicitCommit === undefined);
-		changes = runChanges;
-		const baseDir = workspace.baseDir ?? path.dirname(isolationDir);
+		const runChanges = await trackChanges(
+			workspace,
+			opts.context.repoRoot,
+			explicitCommit === undefined,
+			path.join(baseDir, BASELINE_SPILL_FILE),
+		);
+		teardown.changes = runChanges;
 		const owner = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE))
 			.json()
 			.catch(() => undefined);
-		generation = lifecycle.register(
+		teardown.generation = lifecycle.register(
 			{
 				agentId: opts.agentId,
 				keepAlive: opts.baseOptions.keepAlive !== false,
@@ -788,7 +893,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 							nested: "source-working-copy",
 						},
 			},
-			releaseIsolation,
+			teardown.releaseIsolation,
 			typeof owner?.startToken === "string" ? owner.startToken : undefined,
 		);
 		const result = await runSubprocess({
@@ -798,26 +903,21 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			preloadedExtensionPaths: undefined,
 			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
-			onCleanupDeferred: completion => {
-				deferredCleanup = completion;
-				opts.baseOptions.onCleanupDeferred?.(completion);
-			},
+			onCleanupDeferred: recordCleanupDeferred(teardown, opts.baseOptions.onCleanupDeferred),
 			// One-shot runs get `releaseBase` (never touches the worktree): their
 			// `finalizeSubagentLifecycle` calls `onRelease` before this function's
 			// post-run capture, so the handle must survive until the `finally`
 			// below cleans it up. Only kept-alive runs hand full capture+cleanup
 			// (`releaseIsolation`) to the agent lifecycle.
-			onRelease: opts.baseOptions.keepAlive === false ? releaseBase : releaseIsolation,
-			deferIrcWakeRelease: release => {
-				releaseIrcWakes = release;
-			},
+			onRelease: opts.baseOptions.keepAlive === false ? teardown.releaseBase : teardown.releaseIsolation,
+			deferIrcWakeRelease: teardown.deferIrcWakeRelease,
 		});
 		opts.onSubprocessResult?.(result);
 		// A successful result cannot be captured while deferred owner jobs or
 		// shutdown hooks may still write the worktree. Failed runs skip capture,
 		// so their cleanup remains asynchronous.
-		if (deferredCleanup && result.exitCode === 0) {
-			await deferredCleanup;
+		if (teardown.deferredCleanup && result.exitCode === 0) {
+			await teardown.deferredCleanup;
 		}
 		if (opts.mergeMode === "branch" && result.exitCode === 0) {
 			let commitResult: CommitToBranchResult | null;
@@ -858,7 +958,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					});
 				} catch (patchErr) {
 					const captureError = patchErr instanceof Error ? patchErr.message : String(patchErr);
-					const retained = await retain(workspace, `capture failed: ${captureError}`);
+					const retained = await teardown.retain(workspace, `capture failed: ${captureError}`);
 					return remember({
 						...result,
 						error: renderIsolationError({
@@ -872,7 +972,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					});
 				}
 			}
-			handedOff = deltaFingerprint(commitResult?.rootPatch ?? "", commitResult?.nestedPatches ?? []);
+			teardown.handedOff = deltaFingerprint(commitResult?.rootPatch ?? "", commitResult?.nestedPatches ?? []);
 			// The branch holds the root-repo work, but nested-repo patches exist
 			// only in memory until written; the workspace goes away in `finally`.
 			try {
@@ -890,7 +990,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				});
 			} catch (persistErr) {
 				const message = persistErr instanceof Error ? persistErr.message : String(persistErr);
-				const retained = await retain(workspace, `capture failed: ${message}`);
+				const retained = await teardown.retain(workspace, `capture failed: ${message}`);
 				return remember({
 					...result,
 					branchName: commitResult?.branchName,
@@ -908,11 +1008,11 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		if (result.exitCode === 0) {
 			try {
 				const capture = await writeIsolationPatch(runChanges, opts.artifactsDir, opts.agentId);
-				handedOff = capture.fingerprint;
+				teardown.handedOff = capture.fingerprint;
 				return remember({ ...result, ...capture.artifacts });
 			} catch (patchErr) {
 				const message = patchErr instanceof Error ? patchErr.message : String(patchErr);
-				const retained = await retain(workspace, `capture failed: ${message}`);
+				const retained = await teardown.retain(workspace, `capture failed: ${message}`);
 				return remember({
 					...result,
 					error: renderIsolationError({
@@ -929,27 +1029,28 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return remember(opts.buildFailureResult(err));
 	} finally {
 		// Post-run capture is over: explicit release may now take the workspace.
-		if (generation) lifecycle.runFinished(opts.agentId, generation);
+		if (teardown.generation) lifecycle.runFinished(opts.agentId, teardown.generation);
 		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
 		let lateCleanup: Promise<void> | undefined;
 		try {
 			if (
-				workspace &&
-				!retainWorkspace &&
-				!releasePromise &&
+				teardown.workspace &&
+				!teardown.retained &&
+				!teardown.releasing &&
 				!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
 			) {
-				if (deferredCleanup) {
-					lateCleanup = deferredCleanup.then(cleanupHandle);
+				if (teardown.deferredCleanup) {
+					lateCleanup = teardown.deferredCleanup.then(teardown.cleanupHandle);
 					trackLateCleanup(lateCleanup, {
 						agentId: opts.agentId,
 						resource: "isolation",
 					});
 				} else {
-					await cleanupHandle();
+					await teardown.cleanupHandle();
 				}
 			}
 			// The worktree is captured: a held peer message may now wake a turn in it.
+			const releaseIrcWakes = teardown.releaseIrcWakes;
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();
@@ -957,7 +1058,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			// The id is this launch's until its run's deferred cleanup, and the workspace cleanup this `finally`
 			// hands on after it, have settled.
 			if (reservation !== undefined) {
-				releaseLaunchAfter(AgentRegistry.global(), opts.agentId, reservation, lateCleanup ?? deferredCleanup);
+				releaseLaunchAfter(
+					AgentRegistry.global(),
+					opts.agentId,
+					reservation,
+					lateCleanup ?? teardown.deferredCleanup,
+				);
 			}
 		}
 	}
