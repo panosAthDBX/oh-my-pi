@@ -31,6 +31,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as natives from "@oh-my-pi/pi-natives";
 import { postmortem, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 
 const host = getWorkspaceLifecycleHost();
 let root: string;
@@ -723,6 +724,19 @@ function leaseInit(agentId: string, baseDir: string): Omit<WorkspaceLease, "gene
 	};
 }
 
+/**
+ * Register a lease whose release callback only `service` holds (built here, so no test frame keeps it);
+ * returns a weak handle on that callback.
+ */
+function registerWeakRelease(
+	service: WorkspaceLifecycleService,
+	agentId: string,
+	baseDir: string,
+): { generation: string; release: WeakRef<() => Promise<void>> } {
+	const release = async (): Promise<void> => {};
+	return { generation: service.register(leaseInit(agentId, baseDir), release), release: new WeakRef(release) };
+}
+
 describe("workspace lease persistence ownership", () => {
 	for (const action of ["supersede", "shutdown"] as const) {
 		it(`denies teardown when ${action} occurs during the persistence drain`, async () => {
@@ -808,6 +822,17 @@ describe("workspace lease persistence ownership", () => {
 			}
 		});
 	}
+
+	it("drops the runner's release callback once the lease settles", async () => {
+		const baseDir = path.join(root, "settled-release");
+		await fs.mkdir(baseDir);
+		const service = new WorkspaceLifecycleService();
+		const { generation, release } = registerWeakRelease(service, "SettledRelease", baseDir);
+		expect(await service.runGates("SettledRelease", generation)).toBeUndefined();
+		service.update("SettledRelease", generation, { state: "released" });
+		await service.whenSettled("SettledRelease", generation);
+		expect(await collected(release, COLLECT_DEADLINE_MS)).toBe(true);
+	}, 30_000);
 });
 
 describe("task schema baseline", () => {

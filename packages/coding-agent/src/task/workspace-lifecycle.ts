@@ -65,8 +65,11 @@ export const WORKSPACE_LEASE_FILE = ".omp-workspace-lease.json";
 
 interface LeaseEntry {
 	lease: WorkspaceLease;
-	/** The runner's memoized capture+gate+teardown. */
-	release: () => Promise<void>;
+	/**
+	 * The runner's memoized capture+gate+teardown. Dropped once the lease settles: a settled lease is
+	 * never released again, and the callback keeps the run's workspace state reachable.
+	 */
+	release?: () => Promise<void>;
 	trigger: WorkspaceReleaseTrigger;
 	reason: string;
 	explicit?: Promise<WorkspaceReleaseResult>;
@@ -217,11 +220,13 @@ export class WorkspaceLifecycleService implements WorkspaceLifecycleHost {
 		entry.trigger = "explicit";
 		entry.reason = opts.reason;
 		this.#setState(entry, { state: "releasing" });
+		// Taken before the lease can settle (which drops it), so this call still joins the runner's release.
+		const release = entry.release;
 		entry.explicit = (async () => {
 			try {
 				// Tombstoned: the ref stays as a terminal row so it can never be revived.
 				if (lifecycle.has(agentId)) await lifecycle.release(agentId, undefined, { tombstone: true });
-				await entry.release();
+				await release?.();
 			} catch (error) {
 				if (!isSettled(entry.lease)) this.#setState(entry, { state: "held", holdReason: errorMessage(error) });
 			}
@@ -344,6 +349,7 @@ export class WorkspaceLifecycleService implements WorkspaceLifecycleHost {
 		if (isSettled(entry.lease)) {
 			entry.unsubscribe?.();
 			entry.unsubscribe = undefined;
+			entry.release = undefined;
 			// After the settled sidecar write, so a shutdown waiting on it never exits first.
 			void entry.persisting.then(() => entry.settled.resolve());
 		}
