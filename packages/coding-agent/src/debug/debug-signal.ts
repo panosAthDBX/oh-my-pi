@@ -236,7 +236,16 @@ async function runHeap(_request: DebugRequest, reportsDir: string): Promise<Debu
 	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 	const file = path.join(reportsDir, `omp-heap-${process.pid}-${stamp}.heapsnapshot`);
 	await fs.mkdir(reportsDir, { recursive: true });
-	await fs.writeFile(file, new Uint8Array(snapshot), { mode: 0o600 });
+	// `wx`: a mode only applies on creation, so never write into a file (or symlink) that already exists.
+	const handle = await fs.open(file, "wx", 0o600);
+	try {
+		await handle.writeFile(new Uint8Array(snapshot));
+	} catch (error) {
+		await handle.close();
+		await fs.rm(file, { force: true });
+		throw error;
+	}
+	await handle.close();
 	return {
 		path: file,
 		summary: `V8 heap snapshot ${formatBytes(snapshot.byteLength)}; it contains raw memory (credentials included): keep it local, never share it`,

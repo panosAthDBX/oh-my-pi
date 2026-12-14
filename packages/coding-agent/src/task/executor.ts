@@ -19,6 +19,7 @@ import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi
 import {
 	isRecord,
 	logger,
+	materializeString,
 	popLoopPhase,
 	postmortem,
 	prompt,
@@ -2216,9 +2217,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// task result's details for the parent's lifetime. Copy the kept code units.
 	const trimRecentOutputTail = () => {
 		if (recentOutputTail.length > RECENT_OUTPUT_TAIL_BYTES * 2) {
-			recentOutputTail = Buffer.from(recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES), "utf16le").toString(
-				"utf16le",
-			);
+			recentOutputTail = materializeString(recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES));
 		}
 	};
 
