@@ -434,6 +434,20 @@ describe("workspace lifecycle host companion", () => {
 		expect(again.status).toBe("already-released");
 	});
 
+	it("refuses releasing an idle owner whose delivered message has not started its turn yet", async () => {
+		await spawn("Messaged");
+		const session = AgentRegistry.global().get("Messaged")?.session as unknown as { ircWakesPending: boolean };
+		session.ircWakesPending = true;
+		const { generation } = lease("Messaged");
+		expect(await host.release("Messaged", { generation, reason: "x" })).toMatchObject({
+			status: "refused",
+			reason: "active-owner",
+		});
+		expect(await exists(lease("Messaged").workspaceDir)).toBe(true);
+		session.ircWakesPending = false;
+		expect((await host.release("Messaged", { generation, reason: "x" })).status).toBe("released");
+	});
+
 	it("refuses unknown agents, stale generations and running owners", async () => {
 		expect((await host.release("Nobody", { generation: "1", reason: "x" })).reason).toBe("unknown-agent");
 		let running: string | undefined;
