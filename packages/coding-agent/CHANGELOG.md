@@ -8,7 +8,7 @@
 
 ### Added
 
-- `/teleport <ssh-host> [--cwd <dir>]` moves the session to another machine and continues it there in a new Tern session, the running turn and its non-isolated subagents included; both checkouts must be on the same commit.
+- `/teleport <ssh-host> [--cwd <dir>]` moves the session to another machine and continues it there in a new Tern session, the running turn and its non-isolated subagents included. The host must run the same omp, Tern and enabled plugins, with both checkouts on the same commit; otherwise it reports every difference to fix (to you and the agent) and the session stays here.
 
 ### Changed
 

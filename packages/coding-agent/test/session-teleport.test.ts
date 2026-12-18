@@ -1,5 +1,45 @@
 import { describe, expect, it } from "bun:test";
-import { parseTeleportArgs, remoteCwdFor, TeleportError } from "../src/session/teleport";
+import { parseTeleportArgs, remoteCwdFor, TeleportError, toolsetDifferences } from "../src/session/teleport";
+
+describe("toolsetDifferences", () => {
+	const here = {
+		omp: "19.6.1",
+		tern: "tern 0.9.60 (ce4a63c)",
+		plugins: new Map([
+			["fff", "0.11.1-omp.2"],
+			["lifecycle", "0.8.1"],
+		]),
+	};
+
+	it("reports nothing for an identical host", () => {
+		expect(toolsetDifferences(here, { ...here, plugins: new Map(here.plugins) })).toEqual([]);
+	});
+
+	it("lists each omp, Tern and plugin difference, plugins missing on either side included", () => {
+		expect(
+			toolsetDifferences(here, {
+				omp: "18.20.0",
+				tern: "tern 0.9.59 (abc1234)",
+				plugins: new Map([
+					["fff", "0.11.1-omp.1"],
+					["extra", "1.0.0"],
+				]),
+			}),
+		).toEqual([
+			"omp: here 19.6.1, there 18.20.0",
+			"tern: here tern 0.9.60 (ce4a63c), there tern 0.9.59 (abc1234)",
+			"plugin extra: here not installed, there 1.0.0",
+			"plugin fff: here 0.11.1-omp.2, there 0.11.1-omp.1",
+			"plugin lifecycle: here 0.8.1, there not installed",
+		]);
+	});
+
+	it("skips plugins when omp is missing there, and Tern when this machine has none", () => {
+		expect(toolsetDifferences({ ...here, tern: undefined }, { tern: "tern 1.0" })).toEqual([
+			"omp: here 19.6.1, there not installed",
+		]);
+	});
+});
 
 describe("remoteCwdFor", () => {
 	const home = "/Users/me";
