@@ -58,6 +58,7 @@ import {
 import { RemoteAgentLifecycle, RemoteAgentRegistry, RemoteIrcBus } from "./agents-remote";
 import { ownWorkerToolScope } from "./integrations";
 import { trackWorkerSubscription } from "./support";
+import { holdWorkerLeases } from "./workspace-lifecycle";
 
 /** Boot globals of {@link agentsThreadService}: main's singletons and this worker's session bridge. */
 export interface AgentsThreadGlobals {
@@ -146,6 +147,7 @@ export class MainSessionBridge {
 			agentRegistry: opened.agentRegistry,
 			retainHome: () => this.#peer.retain?.() ?? (() => {}),
 			endHome: reason => this.#peer.terminate?.(reason),
+			holdHomeLeases: reason => holdWorkerLeases(this.#peer.threadId, reason),
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });

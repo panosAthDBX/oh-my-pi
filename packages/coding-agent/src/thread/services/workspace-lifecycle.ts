@@ -79,6 +79,29 @@ interface WorkerOwnership {
 }
 const owners = new Map<WorkerPeer["threadId"], WorkerOwnership>();
 
+/** Persist `lease` as `held`, then drop its hold on its worker; a successor that reused its id is left alone. */
+function holdOwnedLease(lease: OwnedLease, reason: string): Promise<void> {
+	const current = lease.service.list().find(item => item.agentId === lease.agentId);
+	if (current?.generation !== lease.generation) {
+		lease.release();
+		return Promise.resolve();
+	}
+	return lease.service.holdAtShutdown(lease.agentId, reason).finally(lease.release);
+}
+
+/**
+ * Shutdown gave up on a worker that closed a session but never answered its dispose: persist every workspace lease
+ * the worker still owns as `held` and drop that lease's hold on it, as the worker's exit would. The worker itself
+ * keeps running, unheld.
+ */
+export async function holdWorkerLeases(threadId: WorkerPeer["threadId"], reason: string): Promise<void> {
+	const owner = owners.get(threadId);
+	if (!owner) return;
+	const leases = [...owner.leases.values()];
+	owner.leases.clear();
+	await Promise.all(leases.map(lease => holdOwnedLease(lease, reason)));
+}
+
 export const workspaceLifecycleThreadService: ThreadService = {
 	name: KIND,
 	installMain(peer): void {
@@ -137,15 +160,10 @@ export const workspaceLifecycleThreadService: ThreadService = {
 		for (const stop of Array.from(owner.gates)) stop();
 		for (const lease of owner.leases.values()) {
 			// A delayed worker exit must not hold a successor that reused its id.
-			const current = lease.service.list().find(item => item.agentId === lease.agentId);
-			if (current?.generation === lease.generation) {
-				trackLateCleanup(
-					lease.service
-						.holdAtShutdown(lease.agentId, `workspace owner worker exited: ${reason}`)
-						.finally(lease.release),
-					{ agentId: lease.agentId, resource: "isolation" },
-				);
-			} else lease.release();
+			trackLateCleanup(holdOwnedLease(lease, `workspace owner worker exited: ${reason}`), {
+				agentId: lease.agentId,
+				resource: "isolation",
+			});
 		}
 		owner.leases.clear();
 	},
