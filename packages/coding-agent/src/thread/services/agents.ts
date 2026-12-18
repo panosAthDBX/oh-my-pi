@@ -143,6 +143,7 @@ export class MainSessionBridge {
 			asyncJobManager: opened.asyncJobManager,
 			agentRegistry: opened.agentRegistry,
 			retainHome: () => this.#peer.retain?.() ?? (() => {}),
+			endHome: reason => this.#peer.terminate?.(reason),
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
