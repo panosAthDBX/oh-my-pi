@@ -25,8 +25,9 @@
 - A kept-alive isolated subagent hosted on a worker thread stays resumable in its leased checkout after it is parked (idle TTL or `task.maxIdleAgents`): its worker is kept until that workspace lease settles, instead of retiring after 60 idle seconds and taking the only reviver for the checkout with it
 - A worker-homed subagent whose park was still disposing at shutdown is also ended once every shutdown bound has elapsed, like one disposed by the shutdown itself, including when another agent took its id meanwhile (that agent is released, not ended)
 - A session that spawns many isolated subagents no longer grows by each one's workspace snapshot (its staged, unstaged and untracked changes when it started): a finished, parked or released isolated run keeps the snapshot on disk beside its workspace instead of in memory, and no longer holds on to its launch request
-- A Supermemory `/memory clear` stays in effect when the session is resumed, or switched away from and back to, before its next prompt: the system prompt saved with the cleared recall is no longer restored
-- Switching `memory.backend`, or the Supermemory scope (`supermemory.scoping`, a move to another repository under per-project scoping, another server or account), updates the system prompt at once even while the prompt cache is warm, so the old memory block is no longer sent and the next recall is delivered; a session resumed under another backend or Supermemory scope no longer reuses the system prompt saved under the old one
+- A Supermemory `/memory clear` stays in effect when the session is resumed, or switched away from and back to, before its next prompt: no system prompt saved before the clear is restored
+- Changing `memory.backend` or `supermemory.scoping`, or moving to another repository under per-project Supermemory scoping, rebuilds the system prompt at once, even while the prompt cache is warm: the old memory block is no longer sent, and the new backend's first-turn recall is included. Other memory setting changes are still held while the prompt cache is warm, like other prompt inputs
+- A saved system prompt is restored on resume or session switch only under the memory backend it was saved with and, for Supermemory, the same server, account and namespace; one saved without that record (by a build that does not write it) is rebuilt once
 
 ## [19.8.2] - 2026-12-18
 
