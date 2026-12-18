@@ -4,6 +4,7 @@
 
 ### Added
 
+- `/teleport <ssh-host> [--cwd <dir>]` moves the session to another machine and continues it there in a new Tern session, the running turn and its non-isolated subagents included; both checkouts must be on the same commit.
 - Added the `supermemory` memory backend (Supermemory v5): automatic recall and retention, `recall`/`retain`/`learn`/`memory_edit` and `read memory://<id>`; explicit `retain`/`learn` writes are queued for retry when the server is unreachable ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
 - Added the plugin host companion `ctx.workspaceLifecycle` (apiVersion 1): isolated-workspace leases, explicit gated release and release gates. A gate hold, a failed capture or a failed teardown keeps (holds) the workspace instead of removing it, and a stale generation or a reused slot holds rather than deletes
 - Added `omp debug heap <pid>`: writes a running session's main-thread V8 heap snapshot (owner-only, for Chrome DevTools) to find what holds its memory

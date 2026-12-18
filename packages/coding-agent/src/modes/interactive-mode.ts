@@ -222,6 +222,14 @@ import {
 } from "../utils/program-resume";
 import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 import {
+	parseTeleportArgs,
+	prepareTeleport,
+	TeleportError,
+	type TeleportPlan,
+	teleportSession,
+} from "../session/teleport";
+import { cfgSshMultiplexing } from "../ssh/settings";
+import {
 	disposeTerminalTitleState,
 	initTerminalTitleState,
 	popTerminalTitle,
@@ -6817,7 +6825,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#quitHostOwned(0);
 	}
 
-	#handleTeardownError(action: "close" | "restart", error: unknown): void {
+	#handleTeardownError(action: "close" | "restart" | "teleport", error: unknown): void {
 		this.#abandonClose();
 		const detail = errorMessage(error);
 		// Only a failure after dispose began is permanent (memoized); earlier ones stay retryable.
@@ -6887,7 +6895,90 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 
-		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
+		await this.#relaunch(this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined);
+	}
+
+	/**
+	 * Continue this session on an SSH host, in a new Tern session there. The host is checked while
+	 * the session still runs; then the session is torn down as by `/restart` (running turns cut off,
+	 * not stopped) and moved, so `omp --restore` on the host goes on with them. A failure after the
+	 * teardown relaunches here instead, as `/restart` would.
+	 */
+	async teleport(args: string): Promise<void> {
+		if (this.#isShuttingDown) return;
+		let host: string;
+		let requestedCwd: string | undefined;
+		try {
+			({ host, cwd: requestedCwd } = parseTeleportArgs(args));
+		} catch (error) {
+			this.showError(errorMessage(error));
+			return;
+		}
+		await this.sessionManager.ensureOnDisk();
+		await this.session.flushToDisk();
+		if (!this.sessionManager.isSessionOnDisk()) {
+			this.showError("Cannot teleport: this session is not saved.");
+			return;
+		}
+		this.showStatus(`Checking ${host}…`);
+		let plan: TeleportPlan;
+		try {
+			plan = await prepareTeleport(host, this.sessionManager.getCwd(), {
+				requestedCwd,
+				multiplexing: cfgSshMultiplexing.get(this.settings),
+			});
+		} catch (error) {
+			this.showError(`Cannot teleport: ${errorMessage(error)}`);
+			return;
+		}
+		if (this.#isShuttingDown) return;
+		this.#beginClose();
+		try {
+			await this.#teardown({ reason: postmortem.Reason.EXIT });
+		} catch (error) {
+			this.#handleTeardownError("teleport", error);
+			return;
+		}
+
+		// Read after the teardown: the running turn may have relocated the session meanwhile.
+		const sessionFile = this.sessionManager.getSessionFile();
+		const cwd = this.sessionManager.getCwd();
+		process.stderr.write(`Teleporting to ${host}…\n`);
+		try {
+			if (!sessionFile) throw new TeleportError("this session has no file.");
+			const result = await teleportSession(plan, sessionFile, cwd);
+			// The host owns the session now: this terminal must not restore it after a crash.
+			clearProgramResume();
+			const lines = [
+				chalk.green(`Teleported to ${host}: Tern session "${result.ternSession}" runs it there.`),
+				`Session file there: ${result.remoteSessionFile}`,
+				`Show it here: tern remote attach ${host}`,
+			];
+			if (result.warning) lines.push(chalk.yellow(`Warning: ${result.warning}`));
+			process.stderr.write(`${lines.join("\n")}\n`);
+		} catch (error) {
+			if (error instanceof TeleportError && error.unconfirmed) {
+				// Continuing here too could run the interrupted turn twice; this copy is marked moved.
+				clearProgramResume();
+				process.stderr.write(
+					`${chalk.red(`Teleport unconfirmed: ${error.message}`)}\nCheck ${host} with \`tern remote windows\`; resuming this copy here forks it.\n`,
+				);
+				await postmortem.cleanup();
+				await postmortem.drainStdout();
+				await postmortem.quit(1);
+				return;
+			}
+			process.stderr.write(`${chalk.red(`Teleport failed: ${errorMessage(error)}`)}\nContinuing here.\n`);
+			await this.#relaunch(sessionFile);
+			return;
+		}
+		await postmortem.cleanup();
+		await postmortem.drainStdout();
+		await postmortem.quit(0);
+	}
+
+	/** After a process-exit teardown: relaunch with the original argv, restoring `sessionFile` when given. */
+	async #relaunch(sessionFile: string | undefined): Promise<void> {
 		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();

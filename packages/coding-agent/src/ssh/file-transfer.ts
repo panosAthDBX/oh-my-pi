@@ -117,6 +117,20 @@ export async function remoteHomeDirectory(
 	return home;
 }
 
+/**
+ * Run `command` on `target` under its verified POSIX shell as a login shell (`-lc`, so the account's
+ * PATH applies) and return its stdout. Throws `ptree.NonZeroExitError` carrying stderr on failure.
+ */
+export async function runRemoteCommand(
+	target: SSHConnectionTarget,
+	command: string,
+	opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<string> {
+	const shell = await ensurePosixRemote(target);
+	using child = await spawnSshCommand(target, `${shell} -lc ${quotePosixArgument(command)}`, opts);
+	return await child.text();
+}
+
 /** The cached HOME of `target`'s account, without contacting the host; `undefined` before the first lookup. */
 export function peekRemoteHomeDirectory(target: SSHConnectionTarget): string | undefined {
 	return remoteHomes.get(sshTargetKey(target));
