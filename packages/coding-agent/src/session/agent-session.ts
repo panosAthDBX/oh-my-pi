@@ -1024,6 +1024,12 @@ interface BranchPromptCacheScan {
 	byModel: Map<string, BranchPromptCacheObservation>;
 }
 
+/** The newest committed head a branch persisted for a model, and whether a resume may restore it. */
+interface SentHead {
+	readonly head: PersistedHead;
+	readonly restorable: boolean;
+}
+
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
 function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	const { branch } = scan;
@@ -1649,9 +1655,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#replyPendingFor: string | undefined;
 	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold. */
 	#replySettled = false;
-	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
+	/** {@link #sentHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
 	#persistedHeadMemo:
-		| { branch: WeakRef<object>; length: number; key: string; memory: string; head: PersistedHead | undefined }
+		| { branch: WeakRef<object>; length: number; key: string; memory: string; sent: SentHead | undefined }
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
@@ -7937,7 +7943,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** How the live head differs from the head the branch last sent `model`, read off its persisted entry. */
 	#headChangeSinceSent(model: Model): ObservedPromptCacheEntry["change"] {
-		const sent = this.#persistedHeadFor(model);
+		const sent = this.#sentHeadFor(model)?.head;
 		const live = this.#tools.committedHead;
 		if (!sent || !live || sent.modelKey !== live.modelKey) return undefined;
 		if (sent.promptHash !== live.promptHash) return { kind: "system-prompt" };
@@ -8008,8 +8014,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/** The newest head persisted on this branch for `model`, kept so a resumed transcript keeps its bytes. */
+	/** The newest head persisted on this branch for `model` when it may be restored, so a resumed transcript keeps its bytes. */
 	#persistedHeadFor(model: Model | undefined): PersistedHead | undefined {
+		const sent = this.#sentHeadFor(model);
+		return sent?.restorable ? sent.head : undefined;
+	}
+
+	/**
+	 * The newest head persisted on this branch for `model` (the last one sent to it), and whether it may be
+	 * restored: only a head rendered with the session's current memory (`SessionMemory.promptIdentity`; a head
+	 * without one is unknown) and not followed by a Supermemory `/memory clear` (it may carry the cleared recall).
+	 */
+	#sentHeadFor(model: Model | undefined): SentHead | undefined {
 		if (!model) return undefined;
 		const key = wireModelKey(model);
 		const branch = this.sessionManager.getBranchView();
@@ -8021,24 +8037,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memo.key === key &&
 			memo.memory === memory
 		) {
-			return memo.head;
+			return memo.sent;
 		}
-		let head: PersistedHead | undefined;
+		let sent: SentHead | undefined;
+		let cleared = false;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary") break;
-			// A Supermemory clear: every head before it may carry the cleared recall.
-			if (entry.type === "custom" && entry.customType === RECALL_CLEAR_ENTRY_TYPE) break;
-			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+			if (entry.type !== "custom") continue;
+			if (entry.customType === RECALL_CLEAR_ENTRY_TYPE) cleared = true;
+			if (entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
-				// Rendered with another memory backend or Supermemory scope: its memory block is not this one's.
-				if (found.memory === undefined || found.memory === memory) head = found;
+				sent = { head: found, restorable: !cleared && found.memory === memory };
 				break;
 			}
 		}
-		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, memory, head };
-		return head;
+		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, memory, sent };
+		return sent;
 	}
 
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */

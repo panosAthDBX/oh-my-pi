@@ -563,7 +563,7 @@ export interface PersistedHeadData {
 	readonly parameterHashes?: Readonly<Record<string, string>>;
 	/**
 	 * The memory the head was rendered with (`SessionMemory.promptIdentity`: backend and Supermemory recall
-	 * scope); a resume under another does not restore it. Absent in older entries.
+	 * scope); a resume restores the head only under the same one. Absent in older entries, which are not restored.
 	 */
 	readonly memory?: string;
 }
