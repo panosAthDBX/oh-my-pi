@@ -1049,8 +1049,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					await teardown.cleanupHandle();
 				}
 			}
-			// The worktree is captured: a held peer message may now wake a turn in it.
+			// The worktree is captured: a held peer message may now wake a turn in it. Taken off the teardown first:
+			// the release closes over the child session, and the lease keeps the teardown until it settles.
 			const releaseIrcWakes = teardown.releaseIrcWakes;
+			teardown.releaseIrcWakes = undefined;
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();

@@ -71,8 +71,14 @@ function lease(id: string): WorkspaceLease {
 /**
  * Real isolation runner, workspace and lifecycle; only the model subprocess is faked. Returns a weak handle
  * on the run's options, which in production carry the whole launch request (failure builder, progress).
+ * With `wakeHolds`, the run defers its IRC wake release as a real session does; that release closes over a
+ * stand-in for the child session, weakly recorded in `wakeHolds`.
  */
-async function spawn(id: string, keepAlive: boolean): Promise<WeakRef<IsolatedRunOptions>> {
+async function spawn(
+	id: string,
+	keepAlive: boolean,
+	wakeHolds?: WeakRef<object>[],
+): Promise<WeakRef<IsolatedRunOptions>> {
 	const session = {
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForAdvisorCatchup: async () => true,
@@ -102,6 +108,11 @@ async function spawn(id: string, keepAlive: boolean): Promise<WeakRef<IsolatedRu
 			sessionFile: path.join(root, `${run.id}.jsonl`),
 			status: "running",
 		});
+		if (wakeHolds) {
+			const childSession = { id: run.id };
+			wakeHolds.push(new WeakRef(childSession));
+			run.deferIrcWakeRelease?.(() => void childSession.id);
+		}
 		await Bun.write(path.join(run.worktree ?? "", "work.txt"), `${run.id}\n`);
 		await executorModule.finalizeSubagentLifecycle({
 			id: run.id,
@@ -212,5 +223,17 @@ describe("isolated run baseline memory", () => {
 			expect(await capturedFiles(id)).toEqual({ work: true, later: true, baselineFile: false });
 		}
 		expect(await settledGrowth(before, UNTRACKED_BYTES)).toBeLessThan(UNTRACKED_BYTES);
+	}, 120_000);
+
+	it("drops a parked run's IRC wake release once it ran, so the lease does not keep the session", async () => {
+		const wakeHolds: WeakRef<object>[] = [];
+		for (let run = 0; run < RUNS; run++) {
+			const id = `ParkedWakes${run}`;
+			await spawn(id, true, wakeHolds);
+			await AgentLifecycleManager.global().park(id);
+			expect(lease(id).state).toBe("parked");
+		}
+		expect(wakeHolds).toHaveLength(RUNS);
+		expect(await survivors(wakeHolds)).toBeLessThanOrEqual(1);
 	}, 120_000);
 });
