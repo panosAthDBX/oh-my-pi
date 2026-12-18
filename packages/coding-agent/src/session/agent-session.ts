@@ -313,7 +313,7 @@ import {
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
-import type { SupermemorySessionState } from "../supermemory/state";
+import { RECALL_CLEAR_ENTRY_TYPE, type SupermemorySessionState } from "../supermemory/state";
 import { toolReadsSkillUris } from "../system-prompt";
 import { AUTO_THINKING, parseConfiguredThinkingLevel, shouldDisableReasoning } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -8018,6 +8018,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary") break;
+			// A Supermemory clear: every head before it may carry the cleared recall.
+			if (entry.type === "custom" && entry.customType === RECALL_CLEAR_ENTRY_TYPE) break;
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
