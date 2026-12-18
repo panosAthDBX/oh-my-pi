@@ -7,6 +7,8 @@
 //   `disposed` once it lands, `drained` if the loop ran dry first.
 // - `hung`: the worker never answers `dispose`; tear down the agent lifecycle with a 200 ms bound.
 //   Prints when that returns; the process must then end on its own.
+// - `hung-overlap`: as `hung`, with a second teardown granting 1500 ms started alongside. Prints whether
+//   the worker was still alive between the two deadlines, and once both returned.
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
@@ -24,7 +26,8 @@ async function main(): Promise<void> {
 		name: "agents-probe",
 		globals: (): AgentsProbeGlobals => ({ ready: received => probe.resolve(received) }),
 	};
-	const entry = mode === "hung" ? "./agents-bridge-hung-dispose-worker.ts" : "./agents-bridge-worker.ts";
+	const hung = mode === "hung" || mode === "hung-overlap";
+	const entry = hung ? "./agents-bridge-hung-dispose-worker.ts" : "./agents-bridge-worker.ts";
 	const worker = new SubagentWorker({
 		entry: new URL(entry, import.meta.url),
 		services: [identityThreadService, agentsThreadService, probeService],
@@ -37,14 +40,25 @@ async function main(): Promise<void> {
 	await agents.open("Homed", {});
 	const session = AgentRegistry.global().get("Homed")?.session;
 	if (!(session instanceof RemoteAgentSession)) throw new Error("expected a worker-homed session mirror on main");
+	const state = (): string => (worker.alive ? "alive" : "ended");
 
-	if (mode === "hung") {
+	if (hung) {
 		await agents.adopt("Homed");
 		const lifecycle = AgentLifecycleManager.global();
 		while (!lifecycle.has("Homed")) await Bun.sleep(10);
 		setup();
+		if (mode === "hung-overlap") {
+			const start = Date.now();
+			const teardowns = [lifecycle.dispose(start + 200, start + 200), lifecycle.dispose(start + 1500, start + 1500)];
+			// Real time: what is under test is the first teardown's deadline passing while the second still grants time.
+			await Bun.sleep(700);
+			const between = state();
+			await Promise.all(teardowns);
+			console.log(`worker ${between} between the deadlines; ${state()} after both`);
+			return;
+		}
 		await lifecycle.dispose(Date.now() + 200, Date.now() + 200);
-		console.log(`lifecycle disposed; worker ${worker.alive ? "alive" : "ended"}`);
+		console.log(`lifecycle disposed; worker ${state()}`);
 		return;
 	}
 

@@ -4,7 +4,7 @@ import * as path from "node:path";
 const MAIN = path.join(import.meta.dir, "../fixtures/worker-teardown-main.ts");
 
 /** Run the fixture's `mode` in its own process (only its own loop decides when it ends); killed after `timeoutMs`. */
-async function run(mode: "dispose" | "hung", timeoutMs: number) {
+async function run(mode: "dispose" | "hung" | "hung-overlap", timeoutMs: number) {
 	const child = Bun.spawn([process.execPath, MAIN, mode], { stdout: "pipe", stderr: "inherit" });
 	let timedOut = false;
 	// A watchdog, not a wait: a hang is the failure under test (the child's own loop never ends), so it is
@@ -26,6 +26,14 @@ describe("main-side teardown of a worker-homed session", () => {
 	it("ends a worker that never answers dispose at the lifecycle bound, so the process still exits", async () => {
 		expect(await run("hung", 15_000)).toEqual({
 			stdout: "lifecycle disposed; worker ended",
+			exitCode: 0,
+			timedOut: false,
+		});
+	}, 25_000);
+
+	it("keeps a worker that never answers dispose until the latest overlapping teardown's deadline", async () => {
+		expect(await run("hung-overlap", 15_000)).toEqual({
+			stdout: "worker alive between the deadlines; ended after both",
 			exitCode: 0,
 			timedOut: false,
 		});
