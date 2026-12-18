@@ -46,8 +46,11 @@ const DISPOSE_FLUSH_TIMEOUT_MS = 2_000;
 const RETENTION_CURSOR_ENTRY_TYPE = "supermemory_retention";
 /** Windows count a user-invoked `/skill:` or collab prompt as a user turn, like a typed prompt. */
 const CUSTOM_TURNS = { customTurns: true } as const;
-/** Custom transcript entry recording a `/memory clear`, so a resume does not restore the cleared recall. */
-const RECALL_CLEAR_ENTRY_TYPE = "supermemory_recall_clear";
+/**
+ * Custom transcript entry recording a `/memory clear`, so a resume does not restore the cleared recall,
+ * neither as a persisted recall nor inside a committed head persisted before it.
+ */
+export const RECALL_CLEAR_ENTRY_TYPE = "supermemory_recall_clear";
 
 /** A tool-initiated write in `<agentDir>/supermemory-outbox/<destination>/`; `id` is its document id. */
 interface SupermemoryOutboxEvent extends MemoryOutboxEvent {
