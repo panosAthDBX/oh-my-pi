@@ -113,12 +113,16 @@ interface SpawnOptions {
 	onSubprocessResult?: () => void;
 	/** The child session's dispose (the first step of a native release, before capture and gates). */
 	sessionDispose?: () => Promise<void>;
+	/** Where the run writes its captures; default a dir shared by the suite. */
+	artifactsDir?: string;
+	/** The caller's own release hook (`baseOptions.onRelease`). */
+	onBaseRelease?: () => Promise<void>;
 }
 
 /** Real isolation runner + lifecycle; only the model subprocess is faked. */
 async function spawn(id: string, opts: SpawnOptions = {}): Promise<SingleResult> {
 	const keepAlive = opts.keepAlive ?? true;
-	const artifactsDir = path.join(root, "artifacts");
+	const artifactsDir = opts.artifactsDir ?? path.join(root, "artifacts");
 	await fs.mkdir(artifactsDir, { recursive: true });
 	const session = {
 		prepareForHeadlessAdvisorDrain: () => {},
@@ -172,6 +176,7 @@ async function spawn(id: string, opts: SpawnOptions = {}): Promise<SingleResult>
 			index: 0,
 			id,
 			keepAlive,
+			onRelease: opts.onBaseRelease,
 		},
 		context: await prepareIsolationContext(repo),
 		// Production config: `isolation.backend: apfs` (never `auto`, which picks ovnfs when found).
@@ -432,6 +437,31 @@ describe("workspace lifecycle host companion", () => {
 		expect(AgentRegistry.global().get("GateOk")?.status).toBe("aborted");
 		const again = await host.release("GateOk", { generation: l.generation, reason: "integrated" });
 		expect(again.status).toBe("already-released");
+	});
+
+	it("keeps a release's capture when the caller's release hook removes a temporary artifacts dir", async () => {
+		// `--no-session`: the run's artifacts dir is temporary, and once its delivered result let go of it, the
+		// agent's hold (`baseOptions.onRelease`, upstream 53ed00686e) is the last one: releasing it removes the dir.
+		const artifactsDir = path.join(root, "temporary-artifacts");
+		await spawn("TempArtifacts", {
+			artifactsDir,
+			onBaseRelease: () => fs.rm(artifactsDir, { recursive: true, force: true }),
+		});
+		const { generation, workspaceDir } = lease("TempArtifacts");
+		// A follow-up's work after the run-end capture: the release capture holds its only copy outside the workspace.
+		await Bun.write(path.join(workspaceDir, "follow-up.txt"), "after the result\n");
+		const atGate: boolean[] = [];
+		gate(async l => {
+			atGate.push(await exists(l.capture?.patchPath ?? ""));
+			return { ok: true };
+		});
+
+		const result = await host.release("TempArtifacts", { generation, reason: "x" });
+
+		expect(result.status).toBe("released");
+		expect(atGate).toEqual([true]);
+		const patch = await Bun.file(result.lease?.capture?.patchPath ?? "").text();
+		expect(patch).toContain("+after the result");
 	});
 
 	it("refuses releasing an idle owner whose delivered message has not started its turn yet", async () => {
