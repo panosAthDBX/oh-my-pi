@@ -60,6 +60,7 @@ export const WORKSPACE_RELEASE_BOUND_MS = 60_000;
  * them by owner liveness (orphan).
  */
 const HELD_WRITE_HEADROOM_MS = 5000;
+const SHUTDOWN_ABANDON_REASON = "shutdown deadline: session teardown unanswered";
 const SHUTDOWN_HOLD_REASON = "shutdown deadline: release incomplete";
 
 async function persistAgentTombstone(ref: AgentRef, sessionFile: string): Promise<void> {
@@ -876,7 +877,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// them asked for, when that dispose's own deadline fires. The waits below end on the same
 		// signal, so the holds drop in the dispatch that ends them.
 		this.#teardownAt = Math.max(this.#teardownAt, holdUntil);
-		const deadline = AbortSignal.timeout(Math.max(0, holdUntil - Date.now()));
+		// Ref'd timers, not `AbortSignal.timeout`: a release waiting only on unref'd work must still expire and
+		// hold its lease rather than let the loop drain (stdin EOF in RPC mode) with the lease left as it was.
+		// Unref'd once every wait settled: past that they only end the holds of revives still in flight.
+		const timers: NodeJS.Timeout[] = [];
+		const expiryAt = (at: number): AbortSignal => {
+			const expiry = new AbortController();
+			const abort = () => expiry.abort(new DOMException("The operation timed out.", "TimeoutError"));
+			timers.push(setTimeout(abort, Math.max(0, at - Date.now())));
+			return expiry.signal;
+		};
+		const deadline = expiryAt(holdUntil);
 		deadline.addEventListener(
 			"abort",
 			() => {
@@ -884,10 +895,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			},
 			{ once: true },
 		);
-		const agentDeadline =
-			holdUntil === deadlineAt ? deadline : AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
-		/** Wait for `work` until `timeout`; on expiry keep an owned release reachable and hold a gated lease. */
-		const bounded = async (id: string, work: Promise<void>, timeout: AbortSignal, gated: boolean, owned: boolean) => {
+		const agentDeadline = holdUntil === deadlineAt ? deadline : expiryAt(deadlineAt);
+		/**
+		 * Wait for `work` until `timeout`; on expiry keep an owned release reachable, hold a gated lease, then abandon
+		 * the session's home so calls it never answered reject instead of keeping the process waiting on them.
+		 */
+		const bounded = async (
+			id: string,
+			work: Promise<void>,
+			timeout: AbortSignal,
+			gated: boolean,
+			owned: boolean,
+			session?: AgentSessionHandle | null,
+		) => {
 			// Expiry is the timer firing, never a wall-clock comparison that could miss it by a millisecond.
 			try {
 				await untilAborted(timeout, () => work);
@@ -895,6 +915,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				if (timeout.aborted) {
 					if (owned) trackLateCleanup(work, { id, resource: "adopted-agent" });
 					if (gated) await workspaces.holdAtShutdown(id, SHUTDOWN_HOLD_REASON);
+					session?.abandon?.(SHUTDOWN_ABANDON_REASON);
 				}
 				logger.warn("Agent cleanup exceeded its deadline", {
 					id,
@@ -907,8 +928,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			...ids.map(id => {
 				const gated = gatedIds.has(id);
 				const running = this.#registry.get(id)?.status === "running";
+				// Read before releasing: the release detaches the session from its ref.
+				const session = this.#registry.get(id)?.session;
 				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
-				const waited = bounded(id, release, gated ? deadline : agentDeadline, gated, true);
+				const waited = bounded(id, release, gated ? deadline : agentDeadline, gated, true, session);
 				if (gated) gatedWork.push(waited);
 				return waited;
 			}),
@@ -932,6 +955,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			await Promise.all(work);
 		} finally {
 			cancelSignalHold?.();
+			for (const timer of timers) timer.unref();
 		}
 		this.#revivals.clear();
 		this.#parks.clear();
