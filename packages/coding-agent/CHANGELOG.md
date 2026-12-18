@@ -27,7 +27,6 @@
 - A session that spawns many isolated subagents no longer grows by each one's workspace snapshot (its staged, unstaged and untracked changes when it started): a finished, parked or released isolated run keeps the snapshot on disk beside its workspace instead of in memory, and no longer holds on to its launch request
 - A Supermemory `/memory clear` stays in effect when the session is resumed, or switched away from and back to, before its next prompt: the system prompt saved with the cleared recall is no longer restored
 - Switching `memory.backend`, or the Supermemory scope (`supermemory.scoping`, a move to another repository under per-project scoping, another server or account), updates the system prompt at once even while the prompt cache is warm, so the old memory block is no longer sent and the next recall is delivered; a session resumed under another backend or Supermemory scope no longer reuses the system prompt saved under the old one
-- With `--no-session`, releasing a kept-alive isolated subagent's workspace keeps the patches it captured (nested-repository patches included) instead of deleting them before the workspace-lifecycle release gates run
 
 ## [19.8.2] - 2026-12-18
 
