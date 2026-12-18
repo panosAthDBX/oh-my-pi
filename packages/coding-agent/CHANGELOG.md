@@ -22,6 +22,7 @@
 - The 60-second workspace release bound at shutdown is a referenced timer, so it fires and persists `held` even when a release waits only on work that would not keep the process alive; a worker-homed subagent whose teardown is still unanswered once every shutdown bound has elapsed has its worker ended, so the process can still exit
 - A kept-alive isolated subagent hosted on a worker thread stays resumable in its leased checkout after it is parked (idle TTL or `task.maxIdleAgents`): its worker is kept until that workspace lease settles, instead of retiring after 60 idle seconds and taking the only reviver for the checkout with it
 - A worker-homed subagent whose park was still disposing at shutdown is also ended once every shutdown bound has elapsed, like one disposed by the shutdown itself, including when another agent took its id meanwhile (that agent is released, not ended)
+- A session that spawns many isolated subagents no longer grows by each one's workspace snapshot (its staged, unstaged and untracked changes when it started): a finished, parked or released isolated run keeps the snapshot on disk beside its workspace instead of in memory, and no longer holds on to its launch request
 
 ## [19.8.2] - 2026-12-18
 

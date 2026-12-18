@@ -453,7 +453,7 @@ describe("ovnfs checkout recovery", () => {
 		expect(start?.base).toBe("b_1");
 		expect(captured.mock.calls).toEqual([[`/mnt/ovnfs/${start?.name}`, repo]]);
 		expect(committed).toHaveBeenCalledTimes(1);
-		expect(committed.mock.calls[0]?.[1]).toBe(baseline);
+		expect(committed.mock.calls[0]?.[1]).toEqual(baseline);
 		expect(committed.mock.calls[0]?.[5]).toEqual({ rootPatch: binaryPatch, nestedPatches: [] });
 	});
 });
