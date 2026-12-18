@@ -203,6 +203,10 @@ export class WorkspaceLifecycleService implements WorkspaceLifecycleHost {
 		const ref = AgentRegistry.global().get(agentId);
 		if (
 			ref?.status === "running" ||
+			// An idle owner already messaged (still inside the idle delivery window) or starting its turn:
+			// releasing now would tombstone it and drop the delivered message, as parking would.
+			ref?.session?.ircWakesPending ||
+			ref?.session?.isStreaming ||
 			lifecycle.isReviving(agentId) ||
 			lifecycle.isParking(agentId) ||
 			// A one-shot lease settles in its own run; unsettled means the run is still going.
