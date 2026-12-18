@@ -578,6 +578,25 @@ describe("workspace lifecycle at shutdown", () => {
 		await fs.rm(path.dirname(after.retainedDir ?? ""), { recursive: true, force: true });
 	});
 
+	it("holds a gated release at the workspace deadline even when the agent deadline is later", async () => {
+		// Real time: the gate outlives the workspace deadline (200 ms) but not the agent deadline (2 s).
+		gate(async () => {
+			await Bun.sleep(600);
+			return { ok: true };
+		});
+		await spawn("EarlyWorkspaceBound");
+		const before = lease("EarlyWorkspaceBound");
+		const retained = retainedLease("EarlyWorkspaceBound");
+		await AgentLifecycleManager.global().dispose(Date.now() + 2000, Date.now() + 200);
+		expect(lease("EarlyWorkspaceBound")).toMatchObject(SHUTDOWN_HELD);
+		// The late gate pass keeps the workspace instead of removing it.
+		const after = await retained;
+		expect(after).toMatchObject(SHUTDOWN_HELD);
+		expect(await Bun.file(path.join(after.retainedDir ?? "", "work.txt")).text()).toBe("EarlyWorkspaceBound\n");
+		expect(await exists(before.workspaceDir)).toBe(false);
+		await fs.rm(path.dirname(after.retainedDir ?? ""), { recursive: true, force: true });
+	}, 10_000);
+
 	it("bounds and holds an explicit release already in flight when shutdown starts", async () => {
 		const { promise: gateDone, resolve: finishGate } = Promise.withResolvers<void>();
 		gate(async () => {
