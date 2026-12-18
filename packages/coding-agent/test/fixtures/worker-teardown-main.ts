@@ -9,12 +9,20 @@
 //   Prints when that returns; the process must then end on its own.
 // - `hung-overlap`: as `hung`, with a second teardown granting 1500 ms started alongside. Prints whether
 //   the worker was still alive between the two deadlines, and once both returned.
+// - `closed-lease`: the session closes but never answers `dispose`, and its worker also owns an ungated
+//   workspace lease (a nested isolated task's). Prints the worker and lease once teardown (200 ms bound)
+//   returns; the process must then end on its own.
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
+import { getWorkspaceLifecycleService } from "../../src/task/workspace-lifecycle";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { workspaceLifecycleThreadService } from "../../src/thread/services/workspace-lifecycle";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import type { AgentsProbe, AgentsProbeGlobals } from "./agents-bridge-worker";
 
@@ -30,7 +38,7 @@ async function main(): Promise<void> {
 	const entry = hung ? "./agents-bridge-hung-dispose-worker.ts" : "./agents-bridge-worker.ts";
 	const worker = new SubagentWorker({
 		entry: new URL(entry, import.meta.url),
-		services: [identityThreadService, agentsThreadService, probeService],
+		services: [identityThreadService, agentsThreadService, workspaceLifecycleThreadService, probeService],
 		initTimeoutMs: 60_000,
 	});
 	// Setup holds the worker like a run would; from teardown on, only the session's own hold is left.
@@ -41,6 +49,23 @@ async function main(): Promise<void> {
 	const session = AgentRegistry.global().get("Homed")?.session;
 	if (!(session instanceof RemoteAgentSession)) throw new Error("expected a worker-homed session mirror on main");
 	const state = (): string => (worker.alive ? "alive" : "ended");
+
+	if (mode === "closed-lease") {
+		await agents.adopt("Homed");
+		const lifecycle = AgentLifecycleManager.global();
+		while (!lifecycle.has("Homed")) await Bun.sleep(10);
+		await agents.holdDispose("Homed");
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-closed-lease-"));
+		await agents.registerLease("Nested", dir);
+		setup();
+		await lifecycle.dispose(Date.now() + 200, Date.now() + 200);
+		const lease = getWorkspaceLifecycleService()
+			.list()
+			.find(item => item.agentId === "Nested");
+		console.log(`lifecycle disposed; worker ${state()}; lease ${lease?.state}`);
+		await fs.rm(dir, { recursive: true, force: true });
+		return;
+	}
 
 	if (hung) {
 		await agents.adopt("Homed");
