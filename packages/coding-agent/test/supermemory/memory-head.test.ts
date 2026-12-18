@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { supermemoryBackend } from "@oh-my-pi/pi-coding-agent/supermemory/backend";
 import { cfgSupermemoryRecallLimit, cfgSupermemoryScoping } from "@oh-my-pi/pi-coding-agent/supermemory/settings";
@@ -190,5 +191,21 @@ describe("the memory a head was rendered with", () => {
 		await resumed.session.prompt("second");
 
 		expect(resumed.systemPrompts[0]).toEqual([expected]);
+	});
+
+	it("a resume renders a new head over one saved without its memory (another build's)", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const live = await open(sessionManager, render, GLOBAL);
+		await live.session.prompt("first");
+		for (const entry of sessionManager.getEntries()) {
+			if (entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) {
+				Reflect.deleteProperty(entry.data as object, "memory");
+			}
+		}
+
+		const resumed = await open(sessionManager, render, { ...GLOBAL, "supermemory.recallLimit": 3 });
+		await resumed.session.prompt("second");
+
+		expect(resumed.systemPrompts[0]).toEqual(["memory:supermemory:global:3"]);
 	});
 });
