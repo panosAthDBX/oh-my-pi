@@ -309,6 +309,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #teardown = new AbortController();
 	/** Latest deadline a {@link dispose} call asked for; {@link #teardown} aborts when it is reached. */
 	#teardownAt = 0;
+	/** Sessions whose shutdown release outlived its bound, in any overlapping {@link dispose}; see {@link #abandonExpired}. */
+	readonly #expired = new Set<AgentSessionHandle>();
+	/** The bounded waits of every {@link dispose} still waiting on them. */
+	readonly #disposals = new Set<Promise<unknown>>();
+	/** Abandons started by {@link #abandonExpired}; every dispose returns only once they settled. */
+	#abandoning: Promise<void> | undefined;
 	/** Cap on idle adopted agents holding a live session (see {@link AdoptOptions.maxIdleAgents}); <= 0 disables. */
 	#maxIdleAgents = 0;
 	/** Monotonic tick stamped on each idle transition, ordering agents by how long they have been idle. */
@@ -903,8 +909,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// worker holds) runs later: past it a lease is held, never removed.
 		const workspaceDeadline =
 			!gatedPending || holdUntil === workspaceDeadlineAt ? deadline : expiryAt(workspaceDeadlineAt);
-		/** Sessions whose release outlived its bound; abandoned once every bound has run out (see below). */
-		const expired = new Set<AgentSessionHandle>();
 		/**
 		 * Wait for `work` until `timeout`; on expiry keep an owned release reachable, hold a gated lease, and mark
 		 * the session for abandoning, so calls its home never answered reject instead of holding the process.
@@ -924,7 +928,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				if (timeout.aborted) {
 					if (owned) trackLateCleanup(work, { id, resource: "adopted-agent" });
 					if (gated) await workspaces.holdAtShutdown(id, SHUTDOWN_HOLD_REASON);
-					if (session) expired.add(session);
+					if (session) this.#expired.add(session);
 				}
 				logger.warn("Agent cleanup exceeded its deadline", {
 					id,
@@ -968,20 +972,52 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 						waitMessage: "Waiting for workspace release gates",
 					})
 				: undefined;
+		const settled = Promise.allSettled(work);
+		this.#disposals.add(settled);
 		try {
 			// Settled, not all: abandoning before every bound elapsed would end a worker under a sibling still in its bound.
-			await Promise.allSettled(work);
+			await settled;
 		} finally {
+			this.#disposals.delete(settled);
 			cancelSignalHold?.();
 			for (const timer of timers) timer.unref();
-			// Only now: abandoning a worker-homed session ends its whole worker, which may also home a gated release
-			// still inside its longer workspace bound. Its held write above already landed or settled.
-			for (const session of expired) session.abandon?.(SHUTDOWN_ABANDON_REASON);
 		}
+		await this.#abandonExpired();
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
 		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
+	}
+
+	/**
+	 * Abandon every session whose shutdown release outlived its bound. Abandoning a worker-homed session ends its whole
+	 * worker, which may also home a release another overlapping dispose still grants time (its worker holds last until
+	 * the latest deadline any dispose asked for), so this waits for that deadline ({@link #teardown}) and for every
+	 * dispose's bounded waits, held writes included. Each session is abandoned once, by whichever dispose gets here
+	 * first after that; every dispose returns only once those abandons settled.
+	 */
+	async #abandonExpired(): Promise<void> {
+		if (this.#expired.size === 0 && !this.#abandoning) return;
+		const teardown = this.#teardown.signal;
+		if (!teardown.aborted) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			teardown.addEventListener("abort", () => resolve(), { once: true });
+			// Ref'd: the dispose that asked for the latest deadline may have unref'd its timer already.
+			const keepAlive = setInterval(() => {}, 2 ** 30);
+			try {
+				await promise;
+			} finally {
+				clearInterval(keepAlive);
+			}
+		}
+		await Promise.allSettled(this.#disposals);
+		const expired = [...this.#expired];
+		this.#expired.clear();
+		this.#abandoning = Promise.allSettled([
+			this.#abandoning,
+			...expired.map(session => session.abandon?.(SHUTDOWN_ABANDON_REASON)),
+		]).then(() => {});
+		await this.#abandoning;
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
