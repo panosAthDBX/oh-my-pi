@@ -106,6 +106,17 @@ export function isSupermemoryConfigured(config: SupermemoryConfig): config is Co
 }
 
 /**
+ * Server, account (hashed key) and namespace; a persisted recall, retention cursor or committed head
+ * applies only to the same ones.
+ */
+export function supermemoryScope(
+	config: Pick<ConfiguredSupermemoryConfig, "baseUrl" | "apiKey">,
+	namespace: string,
+): string {
+	return JSON.stringify(["supermemory", config.baseUrl, Bun.hash(config.apiKey).toString(16), namespace]);
+}
+
+/**
  * Namespace for `cwd`: `SUPERMEMORY_NAMESPACE` when set, else an opaque, stable one. Per-project
  * scoping hashes the primary repository root (so subdirectories and linked worktrees share one
  * namespace), falling back to `cwd` outside a repository; Supermemory never sees a local path.
