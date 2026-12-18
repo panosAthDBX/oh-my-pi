@@ -28,7 +28,7 @@ import {
 	type SupermemoryMemoryMatch,
 	type SupermemorySearchItem,
 } from "./client";
-import type { ConfiguredSupermemoryConfig } from "./config";
+import { type ConfiguredSupermemoryConfig, supermemoryScope } from "./config";
 
 /** `notice` source of Supermemory failures. */
 const SUPERMEMORY_NOTICE_SOURCE = "Supermemory";
@@ -743,14 +743,9 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		return clears === 0 ? scope : JSON.stringify([scope, clears]);
 	}
 
-	/** Server, account (hashed key) and namespace; a persisted recall or retention cursor applies only to the same ones. */
+	/** {@link supermemoryScope} of this state's server, account and namespace. */
 	#scope(): string {
-		return JSON.stringify([
-			"supermemory",
-			this.#config.baseUrl,
-			Bun.hash(this.#config.apiKey).toString(16),
-			this.namespace,
-		]);
+		return supermemoryScope(this.#config, this.namespace);
 	}
 
 	/** `/memory enqueue`: retain every due window, then the unretained tail. */

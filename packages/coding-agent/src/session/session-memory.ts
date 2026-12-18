@@ -10,7 +10,12 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
-import { isSupermemoryConfigured, loadSupermemoryConfig, resolveSupermemoryNamespace } from "../supermemory/config";
+import {
+	isSupermemoryConfigured,
+	loadSupermemoryConfig,
+	resolveSupermemoryNamespace,
+	supermemoryScope,
+} from "../supermemory/config";
 import type { SupermemorySessionState } from "../supermemory/state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -37,16 +42,15 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 }
 
 /**
- * What the session's memory prompt is drawn from: the backend and, for Supermemory, the server, account
- * and namespace its recall reads. Hashed, since every persisted committed head records it.
+ * What the session's memory prompt is drawn from: the backend and, for a configured Supermemory, the
+ * recall scope its persisted recall entries already record (server, account digest, namespace).
  */
 function memoryPromptIdentity(settings: Settings, cwd: () => string): string {
 	const backend = cfgMemoryBackend.get(settings);
 	if (backend !== "supermemory") return backend;
 	const config = loadSupermemoryConfig(settings);
 	if (!isSupermemoryConfigured(config)) return backend;
-	const scope = JSON.stringify([config.baseUrl, config.apiKey, resolveSupermemoryNamespace(cwd(), config)]);
-	return `${backend}:${Bun.hash(scope).toString(16)}`;
+	return supermemoryScope(config, resolveSupermemoryNamespace(cwd(), config));
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
