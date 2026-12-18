@@ -781,6 +781,8 @@ export interface InteractiveModeContext {
 	shutdown(options?: { cancellable?: boolean }): Promise<void>;
 	/** Restart with the original launch flags, resuming this session. Refuse if the working directory was removed. */
 	restart(): Promise<void>;
+	/** `/teleport <ssh-host> [--cwd <dir>]`: continue this session on the host, in a new Tern session there. */
+	teleport(args: string): Promise<void>;
 	/** Request graceful shutdown at the next fully settled boundary, including background turns. */
 	requestShutdown(): void;
 	checkShutdownRequested(): Promise<void>;

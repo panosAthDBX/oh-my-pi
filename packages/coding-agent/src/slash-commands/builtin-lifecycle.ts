@@ -970,4 +970,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Restart omp with the same launch flags, resuming this session and its running subagents",
 		handleTui: clearThen(ctx => ctx.restart()),
 	},
+	{
+		name: "teleport",
+		icon: "export",
+		description: "Move this session to another machine over SSH and continue it there in Tern",
+		inlineHint: "<ssh-host> [--cwd <remote-dir>]",
+		allowArgs: true,
+		handleTui: clearThen((ctx, command) => ctx.teleport(command.args)),
+	},
 ];

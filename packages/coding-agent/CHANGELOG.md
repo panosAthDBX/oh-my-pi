@@ -6,6 +6,10 @@
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
 
+### Added
+
+- `/teleport <ssh-host> [--cwd <dir>]` moves the session to another machine and continues it there in a new Tern session, the running turn and its non-isolated subagents included; both checkouts must be on the same commit.
+
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
