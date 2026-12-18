@@ -103,8 +103,7 @@ async function open(
 		settings,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
-			find: (provider: string, id: string) =>
-				provider === MODEL.provider && id === MODEL.id ? MODEL : undefined,
+			find: (provider: string, id: string) => (provider === MODEL.provider && id === MODEL.id ? MODEL : undefined),
 			isUsingOAuth: () => false,
 		} as never,
 		toolRegistry: new Map(),
