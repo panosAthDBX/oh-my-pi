@@ -2216,9 +2216,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Hysteresis: let the tail grow to 2x the cap before trimming, so the
 	// 8KB slice copy runs once per ~8KB of output instead of on every token
 	// once the cap is reached. refreshRecentOutput() re-applies the exact cap.
+	// A JSC `slice` shares its source's storage: the kept tail of a multi-MB
+	// reply would pin the whole reply in every progress snapshot, including the
+	// task result's details for the parent's lifetime. Copy the kept code units.
 	const trimRecentOutputTail = () => {
 		if (recentOutputTail.length > RECENT_OUTPUT_TAIL_BYTES * 2) {
-			recentOutputTail = recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES);
+			recentOutputTail = Buffer.from(recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES), "utf16le").toString(
+				"utf16le",
+			);
 		}
 	};
 
