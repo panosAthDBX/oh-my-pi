@@ -1651,7 +1651,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#replySettled = false;
 	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
 	#persistedHeadMemo:
-		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
+		| { branch: WeakRef<object>; length: number; key: string; memory: string; head: PersistedHead | undefined }
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
@@ -3160,6 +3160,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.setSystemPrompt(prompt);
 			},
 			proposeHeadRefresh: () => this.#tools.proposeHeadRefresh(),
+			forceHeadFold: () => this.forceHeadFold(),
 			replaceMemoryTools: tools => this.#tools.replaceMemoryTools(tools),
 		};
 		this.#memory = new SessionMemory(memoryHost, {
@@ -8012,8 +8013,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!model) return undefined;
 		const key = wireModelKey(model);
 		const branch = this.sessionManager.getBranchView();
+		const memory = this.#memory.promptIdentity;
 		const memo = this.#persistedHeadMemo;
-		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
+		if (
+			memo?.branch.deref() === branch &&
+			memo.length === branch.length &&
+			memo.key === key &&
+			memo.memory === memory
+		) {
+			return memo.head;
+		}
 		let head: PersistedHead | undefined;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
@@ -8023,11 +8032,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
-				head = found;
+				// Rendered with another memory backend or Supermemory scope: its memory block is not this one's.
+				if (found.memory === undefined || found.memory === memory) head = found;
 				break;
 			}
 		}
-		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
+		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, memory, head };
 		return head;
 	}
 
@@ -8167,6 +8177,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			memory: this.#memory.promptIdentity,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}

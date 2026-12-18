@@ -7,10 +7,12 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { supermemoryBackend } from "@oh-my-pi/pi-coding-agent/supermemory/backend";
+import { cfgSupermemoryRecallLimit, cfgSupermemoryScoping } from "@oh-my-pi/pi-coding-agent/supermemory/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const MODEL = buildModel({
@@ -137,5 +139,57 @@ describe("a Supermemory /memory clear and the persisted head", () => {
 		const resumed = await open(sessionManager, () => "base", { "memory.backend": "supermemory" });
 		await resumed.session.prompt("second");
 		expect(resumed.systemPrompts[0]).toEqual(["base"]);
+	});
+});
+
+describe("the memory a head was rendered with", () => {
+	/** Stands in for the memory block: what it is drawn from, plus a setting that does not move it. */
+	const render = (settings: Settings) =>
+		`memory:${cfgMemoryBackend.get(settings)}:${cfgSupermemoryScoping.get(settings)}:${cfgSupermemoryRecallLimit.get(settings)}`;
+	const GLOBAL = { "memory.backend": "supermemory", "supermemory.scoping": "global" };
+
+	it.each([
+		["memory.backend", (settings: Settings) => cfgMemoryBackend.override(settings, "off")],
+		["supermemory.scoping", (settings: Settings) => cfgSupermemoryScoping.override(settings, "per-project")],
+	])("a live %s change reaches the next request even while the cache is warm", async (_id, change) => {
+		const harness = await open(SessionManager.inMemory(), render, GLOBAL);
+		await harness.session.prompt("first");
+
+		change(harness.settings);
+		await harness.session.settleMemoryBackend();
+		await harness.session.prompt("second");
+
+		expect(harness.systemPrompts[1]).toEqual([render(harness.settings)]);
+		expect(harness.systemPrompts[1]).not.toEqual(harness.systemPrompts[0]);
+	});
+
+	it("an ordinary Supermemory setting change stays held while the cache is warm", async () => {
+		const harness = await open(SessionManager.inMemory(), render, GLOBAL);
+		await harness.session.prompt("first");
+
+		cfgSupermemoryRecallLimit.override(harness.settings, 3);
+		await harness.session.settleMemoryBackend();
+		await harness.session.prompt("second");
+
+		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+	});
+
+	// The resumed process also has another recall limit: a restored head keeps the transcript's bytes.
+	it.each([
+		["the same scope keeps the transcript's head", "global", "memory:supermemory:global:8"],
+		["another scope renders a new head", "per-project", "memory:supermemory:per-project:3"],
+	])("a resume under %s", async (_case, scoping, expected) => {
+		const sessionManager = SessionManager.inMemory();
+		const live = await open(sessionManager, render, GLOBAL);
+		await live.session.prompt("first");
+
+		const resumed = await open(sessionManager, render, {
+			...GLOBAL,
+			"supermemory.scoping": scoping,
+			"supermemory.recallLimit": 3,
+		});
+		await resumed.session.prompt("second");
+
+		expect(resumed.systemPrompts[0]).toEqual([expected]);
 	});
 });
