@@ -10,6 +10,7 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
+import { isSupermemoryConfigured, loadSupermemoryConfig, resolveSupermemoryNamespace } from "../supermemory/config";
 import type { SupermemorySessionState } from "../supermemory/state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -35,6 +36,19 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 	return memorySettings;
 }
 
+/**
+ * What the session's memory prompt is drawn from: the backend and, for Supermemory, the server, account
+ * and namespace its recall reads. Hashed, since every persisted committed head records it.
+ */
+function memoryPromptIdentity(settings: Settings, cwd: () => string): string {
+	const backend = cfgMemoryBackend.get(settings);
+	if (backend !== "supermemory") return backend;
+	const config = loadSupermemoryConfig(settings);
+	if (!isSupermemoryConfigured(config)) return backend;
+	const scope = JSON.stringify([config.baseUrl, config.apiKey, resolveSupermemoryNamespace(cwd(), config)]);
+	return `${backend}:${Bun.hash(scope).toString(16)}`;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
 	agent: Agent;
@@ -56,6 +70,8 @@ export interface SessionMemoryHost {
 	/** Restores the base prompt captured before a memory promotion; the committed prompt sources stay. */
 	restoreBaseSystemPromptBeforeMemoryPromotion(prompt: string[]): void;
 	proposeHeadRefresh(): Promise<void>;
+	/** Folds the head now, warm prompt cache or not. */
+	forceHeadFold(): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 }
 
@@ -76,6 +92,7 @@ export class SessionMemory {
 	#observedSettings: Record<string, unknown> | undefined;
 	/** Dispatched setting changes still running, including backend hooks that run outside the transition queue. */
 	readonly #settingsChanges = new Set<Promise<void>>();
+	#promptIdentity: string;
 
 	constructor(
 		host: SessionMemoryHost,
@@ -91,6 +108,7 @@ export class SessionMemory {
 		this.#memoryAgentDir = options.memoryAgentDir;
 		this.#memoryTaskDepth = options.memoryTaskDepth ?? 0;
 		this.#createMemoryTools = options.createMemoryTools;
+		this.#promptIdentity = memoryPromptIdentity(host.settings, () => host.cwd());
 		if (this.#memoryAgentDir) this.#runtimeCwd = host.cwd();
 		// Subagents alias the parent's backend state and never replace it live.
 		if (options.memoryEnabled !== false && this.#memoryAgentDir && this.#memoryTaskDepth === 0) {
@@ -163,6 +181,11 @@ export class SessionMemory {
 			logger.warn("Memory lifecycle: applying setting change failed", { changed, error: String(error) });
 			this.#host.emitNotice("error", `Failed to apply memory settings: ${String(error)}`, "Memory");
 		}
+	}
+
+	/** {@link memoryPromptIdentity} of the running backend; a head persisted under another is not restored. */
+	get promptIdentity(): string {
+		return this.#promptIdentity;
 	}
 
 	/** Current serialized backend transition, used by prompt and disposal drains. */
@@ -370,7 +393,12 @@ export class SessionMemory {
 			if (this.#host.isDisposed()) return;
 			await this.#refreshMemoryTools();
 			if (this.#host.isDisposed()) return;
-			await this.#host.proposeHeadRefresh();
+			// Another backend or Supermemory scope: the memory a warm head carries is no longer this session's,
+			// so it folds at once (and the next first-turn recall lands); other edits wait for a cold cache.
+			const identity = memoryPromptIdentity(this.#host.settings, () => cwd);
+			const moved = identity !== this.#promptIdentity;
+			this.#promptIdentity = identity;
+			await (moved ? this.#host.forceHeadFold() : this.#host.proposeHeadRefresh());
 		} catch (error) {
 			await this.#disposeMemoryBackendState(false);
 			if (!this.#host.isDisposed()) {
