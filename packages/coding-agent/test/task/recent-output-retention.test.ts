@@ -11,7 +11,7 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { taskAgent } from "../helpers/ucodingagen9";
 
@@ -20,8 +20,10 @@ const REPLY_BYTES = 8 * 2 ** 20;
 const RUNS = 4;
 
 let tmp: TempDir;
+let restoreDirs: () => void;
 
 beforeEach(() => {
+	restoreDirs = __saveDirsForTests();
 	tmp = TempDir.createSync("omp-recent-output-");
 	vi.spyOn(os, "homedir").mockReturnValue(tmp.path());
 	setAgentDir(path.join(tmp.path(), ".omp", "agent"));
@@ -34,9 +36,12 @@ afterEach(async () => {
 	AgentLifecycleManager.resetGlobalForTests();
 	unregisterCustomApis(MOCK_API_SOURCE);
 	vi.restoreAllMocks();
-	__resetDirsFromEnvForTests();
 	AgentStorage.close();
-	await tmp.remove();
+	try {
+		await tmp.remove();
+	} finally {
+		restoreDirs();
+	}
 });
 
 /** Live heap bytes after full collections; yields between them so stack-pinned cells can go. */
@@ -45,8 +50,8 @@ async function liveBytes(): Promise<number> {
 		Bun.gc(true);
 		await Bun.sleep(0);
 	}
-	const stats = heapStats();
-	return stats.heapSize + stats.extraMemorySize;
+	// `heapSize` already includes string storage (`extraMemorySize`).
+	return heapStats().heapSize;
 }
 
 it("keeps only the recent-output tail of a multi-MB subagent reply in its progress, not the reply", async () => {
@@ -56,11 +61,12 @@ it("keeps only the recent-output tail of a multi-MB subagent reply in its progre
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	let replyBytes = 1024;
+	let replies = 0;
 	const mock = createMockModel({
 		handler: context =>
 			// Side requests (a spawn's label) carry no tools.
 			context.tools?.length
-				? { content: [`${"x".repeat(replyBytes)}\nlast line ${Math.random()}`] }
+				? { content: [`${"x".repeat(replyBytes)}\nlast line ${replies++}`] }
 				: { content: ["Label"] },
 	});
 	const available = modelRegistry.getAvailable.bind(modelRegistry);
@@ -116,8 +122,8 @@ it("keeps only the recent-output tail of a multi-MB subagent reply in its progre
 		const grown = (await liveBytes()) - before;
 
 		expect(kept.every(progress => progress.recentOutput[0]?.startsWith("last line"))).toBe(true);
-		// Pinned replies add at least RUNS × REPLY_BYTES (32 MiB; measured ~74 MiB); kept tails plus
-		// per-run bookkeeping stay far below half of that (measured ~10 MiB).
+		// Pinned replies add at least RUNS × REPLY_BYTES (32 MiB; measured ~37 MiB); kept tails plus
+		// per-run bookkeeping stay far below half of that (measured ~5 MiB).
 		expect(grown).toBeLessThan((RUNS * REPLY_BYTES) / 2);
 	} finally {
 		authStorage.close();

@@ -97,7 +97,7 @@
 
 ### Fixed
 
-- A finished subagent's progress no longer keeps its whole final reply in memory for the parent session's lifetime, only the last 8 KB
+- A finished subagent's progress no longer keeps a large final reply in memory for the parent session's lifetime
 - Session teardown waits up to 60 seconds (from teardown start) for an agent whose isolated workspace release runs plugin gates, and holds a signal exit open only for those; a lease still unsettled at that bound is persisted `held` and never removed afterwards. Ungated isolated releases keep upstream's signal-exit cleanup ([#18519](https://github.com/can1357/oh-my-pi/issues/18519))
 - Workspace-lifecycle plugin gates and lease inventory include nested worker-owned isolated tasks; a dead worker holds its workspace rather than silently losing ownership. Each extension's `ctx.workspaceLifecycle` is bound to that extension, so a gate the same extension registers on main and in worker threads runs once per release; a gate from an extension only a worker loaded still runs, and another thread's registration takes over when the running one unsubscribes or its worker exits
 - Isolated workspaces remain protected when their lease changes during release gates or persistence, and reused workspace slots keep the newest ownership record

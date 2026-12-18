@@ -13,7 +13,7 @@ export default class Debug extends Command {
 	static args = {
 		action: Args.string({
 			description:
-				"profile (main thread + every subagent worker), report (the /debug dump bundle), memory (memory stats + bundle), or heap (main-thread V8 heap snapshot; holds credentials, keep it local)",
+				"profile (main thread + every subagent worker), report (the /debug dump bundle), memory (memory stats + bundle), or heap (main-thread V8 heap snapshot; holds credentials, keep it local; pauses the target while it runs and needs free memory about the heap's size)",
 			required: true,
 			options: [...DEBUG_ACTIONS],
 		}),
