@@ -605,6 +605,8 @@ class IsolationTeardown {
 	readonly #description: string | undefined;
 	readonly #onBaseRelease: (() => Promise<void>) | undefined;
 	#baseReleasePromise: Promise<void> | undefined;
+	/** The release captured changes nobody was handed: its patches in the artifacts dir are their only copy. */
+	#captureKept = false;
 	#cleanupPromise: Promise<void> | undefined;
 	#releasePromise: Promise<void> | undefined;
 
@@ -630,7 +632,9 @@ class IsolationTeardown {
 	};
 
 	readonly releaseBase = (): Promise<void> => {
-		this.#baseReleasePromise ??= this.#onBaseRelease?.() ?? Promise.resolve();
+		// The caller's hook may remove a temporary (`--no-session`) artifacts dir with the agent's hold on it.
+		// ponytail: a kept capture keeps that dir for the process lifetime, as 19.6.1 did; move captures out to free it.
+		this.#baseReleasePromise ??= (this.#captureKept ? undefined : this.#onBaseRelease?.()) ?? Promise.resolve();
 		return this.#baseReleasePromise;
 	};
 
@@ -727,6 +731,8 @@ class IsolationTeardown {
 				// Nothing changed since the run-end capture the caller already
 				// merged or applied: a branch now would only duplicate that work.
 				if (capture.fingerprint === this.handedOff) return;
+				// Nested repositories get no branch: their patches are the only copy once the workspace goes.
+				this.#captureKept = true;
 				let commitResult: CommitToBranchResult | null;
 				try {
 					commitResult = await commitToBranch(
