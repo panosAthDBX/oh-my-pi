@@ -102,6 +102,7 @@
 - `worktree.onExit` removal of a session-owned worktree, `force` included, runs the workspace-lifecycle release gates first and keeps the worktree when a gate holds or fails, when the gates do not finish within the 60-second workspace release bound (shared by all worktrees of one exit), when the worktree changed while they ran, or while an unreleased isolated task workspace forked from it exists. The hold is persisted as a `held` workspace lease in the source repository's git dir (`.git/omp-session-worktrees/<name>/.omp-workspace-lease.json`), never inside the worktree; without gates or dependent workspaces it removes as before
 - ovnfs lifecycle leases retain the separate ownership record path and report failed checkout cleanup as a hold
 - The 60-second workspace release bound at shutdown is a referenced timer, so it fires and persists `held` even when a release waits only on work that would not keep the process alive; a worker-homed subagent whose teardown is still unanswered once every shutdown bound has elapsed has its worker ended, so the process can still exit
+- A kept-alive isolated subagent hosted on a worker thread stays resumable in its leased checkout after it is parked (idle TTL or `task.maxIdleAgents`): its worker is kept until that workspace lease settles, instead of retiring after 60 idle seconds and taking the only reviver for the checkout with it
 
 ## [19.8.2] - 2026-12-18
 
