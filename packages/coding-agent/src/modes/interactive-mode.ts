@@ -6949,7 +6949,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Read after the teardown: the running turn may have relocated the session meanwhile.
 		const sessionFile = this.sessionManager.getSessionFile();
 		const cwd = this.sessionManager.getCwd();
-		process.stderr.write(`Teleporting to ${host}…\n`);
+		process.stderr.write(`Teleporting to ${host}…\n${plan.notes.map(note => `${note}\n`).join("")}`);
 		try {
 			if (!sessionFile) throw new TeleportError("this session has no file.");
 			const result = await teleportSession(plan, sessionFile, cwd);
@@ -6959,6 +6959,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				chalk.green(`Teleported to ${host}: Tern session "${result.ternSession}" runs it there.`),
 				`Session file there: ${result.remoteSessionFile}`,
 				`Show it here: tern remote attach ${host}`,
+				...result.notes,
 			];
 			if (result.warning) lines.push(chalk.yellow(`Warning: ${result.warning}`));
 			process.stderr.write(`${lines.join("\n")}\n`);

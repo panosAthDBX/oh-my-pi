@@ -4,17 +4,23 @@
  * {@link prepareTeleport} checks the host while the session still runs, so a refusal leaves it
  * untouched. {@link teleportSession} runs once the session was torn down as a process exit (as
  * `/restart` does): the interrupted turn and its subagents then go on through `omp --restore` on
- * the host, in a new Tern session there. Only the session travels: both checkouts must already be
- * at the same commit with no uncommitted tracked changes, and the host must run the same omp, Tern
- * and enabled plugins. Every difference is reported at once, so it can be fixed from this session.
+ * the host, in a new Tern session there. The host must run the same omp, Tern and enabled plugins;
+ * every difference is reported at once, so it can be fixed from this session.
+ *
+ * A git checkout travels through `origin`: the host gets a checkout if it has none (a worktree of
+ * its clone of the repo, else a fresh clone), its own uncommitted work is saved on a pushed
+ * `teleport-wip/*` branch, this checkout's changes are committed as WIP and pushed, and the host
+ * checks out that exact commit. Nothing that looks like a credential is ever committed.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import { $which, errorMessage, NonZeroExitError, TempDir, VERSION } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { PluginManager } from "../extensibility/plugins/manager";
+import { detectPastedSecrets } from "../secrets/detect";
 import type { SSHConnectionTarget } from "../ssh/connection-manager";
 import { remoteHomeDirectory, runRemoteCommand, writeRemoteFile } from "../ssh/file-transfer";
 import { quotePosixArgument as q } from "../utils/shell-quote";
@@ -48,8 +54,8 @@ export interface TeleportPlan {
 	tern: string;
 	/** The host account's login shell; it starts omp in the Tern pane so the pane gets the account's PATH. */
 	shell: string;
-	/** Local checkout's HEAD the host matched; `undefined` outside a git checkout. */
-	head?: string;
+	/** What preparing the host's checkout changed there. */
+	notes: string[];
 }
 
 /** Result of {@link teleportSession}. */
@@ -60,14 +66,57 @@ export interface TeleportResult {
 	ternSession: string;
 	/** Why the local copy could not be marked stale, when it could not. */
 	warning?: string;
+	/** What syncing this checkout changed here and on origin. */
+	notes: string[];
 }
 
-/** Local checkout's HEAD and whether tracked files changed; `undefined` outside a git checkout. */
-async function localHead(cwd: string, signal?: AbortSignal): Promise<{ head: string; dirty: boolean } | undefined> {
-	const repo = vcs.git(cwd);
-	if (!repo) return undefined;
-	const [head, status] = await Promise.all([repo.headSha(signal), repo.statusSummary(signal)]);
-	return { head: head ?? "", dirty: status.staged + status.unstaged > 0 };
+/** Largest untracked file the credential scan reads; bigger ones are data, not configuration. */
+const SCAN_FILE_BYTES = 1024 * 1024;
+const SCAN_DIFF_BYTES = 64 * 1024 * 1024;
+
+/** Added lines of a unified diff, per file. */
+function addedLines(diff: string): Map<string, string> {
+	const added = new Map<string, string[]>();
+	let lines: string[] | undefined;
+	for (const line of diff.split("\n")) {
+		if (line.startsWith("+++ ")) {
+			const file = line.slice(4).replace(/^b\//, "");
+			lines = file === "/dev/null" ? undefined : (added.get(file) ?? []);
+			if (lines) added.set(file, lines);
+		} else if (line.startsWith("+") && lines) {
+			lines.push(line.slice(1));
+		}
+	}
+	return new Map([...added].map(([file, text]) => [file, text.join("\n")]));
+}
+
+/** Files whose text holds a known credential shape (only names: values are never reported). */
+function credentialHits(files: Map<string, string>): string[] {
+	// Entropy alone flags hashes and lockfiles; only known credential shapes block a push.
+	return [...files]
+		.filter(([, text]) => detectPastedSecrets(text).some(span => span.kind !== "high-entropy"))
+		.map(([file]) => file);
+}
+
+/** Credential hits in a unified diff's added lines. */
+export function credentialsInDiff(diff: string): string[] {
+	return credentialHits(addedLines(diff));
+}
+
+/** Credential hits in what committing every change of `repo` (untracked files included) would add. */
+async function localCredentialHits(repo: VcsGitRepo, signal?: AbortSignal): Promise<string[]> {
+	const files = addedLines(await repo.diffText({ base: "HEAD", maxBytes: SCAN_DIFF_BYTES }, signal));
+	const root = repo.info().repoRoot;
+	for (const file of await repo.lsFiles(true, true, signal)) {
+		const blob = Bun.file(path.join(root, file));
+		if (blob.size <= SCAN_FILE_BYTES) files.set(file, await blob.text());
+	}
+	return credentialHits(files);
+}
+
+/** Git ref-safe timestamp for branch names. */
+function stamp(): string {
+	return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 /** This machine's `tern --version`; `undefined` without Tern here (nothing to match). */
@@ -169,10 +218,109 @@ function remotePlugins(json: string | undefined): Map<string, string> | undefine
 }
 
 /**
- * Check `host` can take this session: SSH works and the target directory exists; the host runs the
- * same omp, Tern and enabled plugins as here (from its login PATH); and when `cwd` is a git
- * checkout, both sides sit on the same commit with no uncommitted tracked changes. Throws
- * {@link TeleportError} listing every difference to fix.
+ * Shell script that gives the host a checkout at `root` (the repo root holding the session's `cwd`):
+ * a worktree of the host's clone at `primary` when that exists, else a clone of `origin`. Uncommitted
+ * work already there is committed on a new `teleport-wip/<stamp>` branch and pushed to origin.
+ * Prints `note=` lines saying what it changed.
+ */
+export function hostCheckoutScript(p: {
+	root: string;
+	cwd: string;
+	primary?: string;
+	origin: string;
+	stamp: string;
+	from: string;
+}): string {
+	const wip = `teleport-wip/${p.stamp}`;
+	const primary = p.primary ? q(p.primary) : "''";
+	return [
+		"set -e",
+		"export GIT_TERMINAL_PROMPT=0",
+		`if [ ! -e ${q(p.root)} ]; then`,
+		`  if [ -n ${primary} ] && git -C ${primary} rev-parse --git-dir >/dev/null 2>&1; then`,
+		`    git -C ${primary} worktree add -q --detach ${q(p.root)}`,
+		`    printf 'note=%s\\n' ${q(`created ${p.root} as a worktree of ${p.primary}`)}`,
+		"  else",
+		`    git clone -q ${q(p.origin)} ${q(p.root)}`,
+		`    printf 'note=%s\\n' ${q(`cloned origin into ${p.root}`)}`,
+		"  fi",
+		"fi",
+		`cd ${q(p.cwd)}`,
+		'if [ -n "$(git status --porcelain)" ]; then',
+		`  git switch -q -c ${q(wip)}`,
+		"  git add -A",
+		`  git -c commit.gpgsign=false commit -q --no-verify -m ${q(`WIP saved by /teleport from ${p.from}`)}`,
+		`  git push -q origin ${q(`${wip}:refs/heads/${wip}`)}`,
+		`  printf 'note=%s\\n' ${q(`saved its uncommitted changes on ${wip}, pushed to origin`)}`,
+		"fi",
+	].join("\n");
+}
+
+/**
+ * Shell script that checks the host's `cwd` out at `head` on `branch`, fetched from origin. A host
+ * `branch` holding commits `head` lacks is first kept as `teleport-saved/<branch>-<stamp>`.
+ */
+export function hostSyncScript(p: { cwd: string; branch: string; head: string; stamp: string }): string {
+	const ref = q(`refs/heads/${p.branch}`);
+	const saved = `teleport-saved/${p.branch}-${p.stamp}`;
+	return [
+		"set -e",
+		"export GIT_TERMINAL_PROMPT=0",
+		`cd ${q(p.cwd)}`,
+		`git fetch -q origin ${ref}`,
+		`git cat-file -e ${q(`${p.head}^{commit}`)}`,
+		`if git rev-parse -q --verify ${ref} >/dev/null && ! git merge-base --is-ancestor ${ref} ${q(p.head)}; then`,
+		`  git branch -f ${q(saved)} ${ref}`,
+		`  printf 'note=%s\\n' ${q(`kept its diverged ${p.branch} as ${saved}`)}`,
+		"fi",
+		`git checkout -q -B ${q(p.branch)} ${q(p.head)}`,
+	].join("\n");
+}
+
+/**
+ * Commit every change of `repo` (untracked files included, ignored ones not) as WIP, then push its
+ * branch (`teleport/<id>` when detached) to origin. Refuses, committing nothing, when a change looks
+ * like a credential.
+ */
+export async function pushCheckout(
+	repo: VcsGitRepo,
+	host: string,
+	id: string,
+	signal?: AbortSignal,
+): Promise<{ branch: string; head: string; notes: string[] }> {
+	const notes: string[] = [];
+	if (await repo.isDirty(signal)) {
+		const hits = await localCredentialHits(repo, signal);
+		if (hits.length > 0) throw new TeleportError(`Not committing ${hits.join(", ")}: it looks like a credential.`);
+		await repo.stageFiles([], signal);
+		const sha = await repo.commitCreate(`WIP: /teleport to ${host}`, { noVerify: true }, signal);
+		notes.push(`Committed this checkout's changes as WIP ${sha.slice(0, 12)}.`);
+	}
+	const head = await repo.headSha(signal);
+	if (!head) throw new TeleportError("This checkout has no commit to push.");
+	const branch = (await repo.currentBranch(signal)) ?? `teleport/${id}`;
+	try {
+		await repo.push({ remote: "origin", refspec: `HEAD:refs/heads/${branch}` }, signal);
+	} catch (error) {
+		throw new TeleportError(`Could not push ${branch} to origin: ${errorMessage(error).trim()}`);
+	}
+	notes.push(`Pushed ${branch} (${head.slice(0, 12)}) to origin.`);
+	return { branch, head, notes };
+}
+
+/** `note=` lines a host script printed. */
+function notesOf(output: string): string[] {
+	return output
+		.split("\n")
+		.filter(line => line.startsWith("note="))
+		.map(line => line.slice(5));
+}
+
+/**
+ * Check `host` can take this session: SSH works; the host runs the same omp, Tern and enabled
+ * plugins as here (from its login PATH); and nothing to sync looks like a credential. Throws
+ * {@link TeleportError} listing every difference to fix, changing nothing. Then, for a git
+ * checkout, prepares the host's (see {@link hostCheckoutScript}).
  */
 export async function prepareTeleport(
 	host: string,
@@ -186,17 +334,30 @@ export async function prepareTeleport(
 	let home: string;
 	let facts: Map<string, string>;
 	let remoteCwd: string;
-	const [localState, localTern, localPlugins] = await Promise.all([
-		localHead(cwd, signal),
+	let remoteRoot = "";
+	let remotePrimary: string | undefined;
+	const repo = vcs.git(cwd);
+	const [localTern, localPlugins, origin, localHeadSha, localHits] = await Promise.all([
 		localTernVersion(),
 		new PluginManager(cwd).list(),
+		repo?.remoteUrl("origin", signal),
+		repo?.headSha(signal),
+		repo ? localCredentialHits(repo, signal) : [],
 	]);
 	const localToolset = { omp: VERSION, tern: localTern, plugins: enabledPlugins(localPlugins) };
 	try {
 		home = await remoteHomeDirectory(target, { signal, timeoutMs: REMOTE_TIMEOUT_MS });
 		remoteCwd = remoteCwdFor(cwd, home, options.requestedCwd);
+		if (repo) {
+			// A session in a subdirectory: the host checkout's root sits as far above its cwd.
+			const relative = path.relative(repo.info().repoRoot, cwd).split(path.sep).join("/");
+			remoteRoot =
+				relative && remoteCwd.endsWith(`/${relative}`) ? remoteCwd.slice(0, -relative.length - 1) : remoteCwd;
+			const primary = repo.linkedWorktree()?.primaryRoot;
+			remotePrimary = primary && remoteCwdFor(primary, home);
+		}
 		const preflight = [
-			`cd -- ${q(remoteCwd)} 2>/dev/null || { echo missing=1; exit 0; }`,
+			`if cd ${q(remoteCwd)} 2>/dev/null; then here=1; else echo missing=1; cd; here=; fi`,
 			// The verified transfer shell may not read the profile that sets PATH; ask the login shell too.
 			`omp=$(command -v omp || "$SHELL" -lc 'command -v omp')`,
 			`tern=$(command -v tern || "$SHELL" -lc 'command -v tern')`,
@@ -204,8 +365,10 @@ export async function prepareTeleport(
 			`printf 'omp=%s\\ntern=%s\\nshell=%s\\n' "$omp" "$tern" "$SHELL"`,
 			`case $omp in /*) printf 'ompv=%s\\nplugins=%s\\n' "$("$omp" --version 2>/dev/null | head -n 1)" "$("$omp" plugin list --json 2>/dev/null | tr -d '\\n')";; esac`,
 			`case $tern in /*) printf 'ternv=%s\\n' "$("$tern" --version 2>/dev/null | head -n 1)";; esac`,
-			'printf "head=%s\\n" "$(git rev-parse --verify -q HEAD 2>/dev/null)"',
-			"git diff --quiet HEAD -- 2>/dev/null || echo dirty=1",
+			'if [ -n "$here" ]; then',
+			'  printf "head=%s\\n" "$(git rev-parse --verify -q HEAD 2>/dev/null)"',
+			'  [ -z "$(git status --porcelain 2>/dev/null)" ] || echo dirty=1',
+			"fi",
 		].join("\n");
 		facts = parseFacts(await runRemoteCommand(target, preflight, { signal, timeoutMs: REMOTE_TIMEOUT_MS }));
 	} catch (error) {
@@ -213,7 +376,6 @@ export async function prepareTeleport(
 		throw new TeleportError(`Could not reach ${host} over SSH: ${errorMessage(error).trim()}`);
 	}
 	const where = `${host}:${remoteCwd}`;
-	if (facts.has("missing")) throw new TeleportError(`${where} does not exist; pass --cwd <remote-dir>.`);
 	const omp = executable(facts.get("omp"));
 	const tern = executable(facts.get("tern"));
 	// `omp --version` prints `omp/<version>`.
@@ -224,15 +386,17 @@ export async function prepareTeleport(
 	});
 	// Tern runs the session there even when this machine has none to compare with.
 	if (!tern && localToolset.tern === undefined) problems.push("tern: not installed there");
-	if (localState) {
-		const remoteHead = facts.get("head");
-		if (localState.dirty) problems.push("this checkout has uncommitted changes; commit or stash them here");
-		if (!remoteHead) problems.push(`${where} is not a git checkout`);
-		else if (facts.has("dirty")) problems.push(`${where} has uncommitted changes; commit or stash them there`);
-		else if (remoteHead !== localState.head) {
-			problems.push(
-				`git: here ${localState.head.slice(0, 12) || "no commit"}, there ${remoteHead.slice(0, 12)}; check out the same commit on both`,
-			);
+	if (!repo) {
+		if (facts.has("missing")) problems.push(`${where} does not exist; pass --cwd <remote-dir>`);
+	} else {
+		if (!origin) problems.push("this checkout has no origin remote to sync the host through");
+		if (!localHeadSha) problems.push("this checkout has no commit yet");
+		for (const hit of localHits) problems.push(`here, ${hit} looks like it holds a credential; remove or ignore it`);
+		if (!facts.has("missing") && !facts.get("head")) problems.push(`${where} exists but is not a git checkout`);
+		if (facts.has("dirty")) {
+			for (const hit of await hostCredentialHits(target, remoteCwd, signal)) {
+				problems.push(`on ${host}, ${hit} looks like it holds a credential; remove or ignore it there`);
+			}
 		}
 	}
 	if (problems.length > 0 || !omp || !tern) {
@@ -241,6 +405,22 @@ export async function prepareTeleport(
 			`${host} does not match this machine; fix these, then /teleport again:\n${problems.map(line => `- ${line}`).join("\n")}`,
 		);
 	}
+	let notes: string[] = [];
+	if (repo && origin) {
+		const script = hostCheckoutScript({
+			root: remoteRoot,
+			cwd: remoteCwd,
+			primary: remotePrimary,
+			origin,
+			stamp: stamp(),
+			from: os.hostname(),
+		});
+		try {
+			notes = notesOf(await runRemoteCommand(target, script, { signal, timeoutMs: UPLOAD_TIMEOUT_MS }));
+		} catch (error) {
+			throw new TeleportError(`Could not prepare the checkout on ${host}: ${errorMessage(error).trim()}`);
+		}
+	}
 	return {
 		target,
 		home,
@@ -248,8 +428,28 @@ export async function prepareTeleport(
 		omp,
 		tern,
 		shell: executable(facts.get("shell")) ?? "/bin/sh",
-		head: localState?.head,
+		notes: notes.map(note => `${host}: ${note}`),
 	};
+}
+
+/** Credential hits in what committing every change at the host's `cwd` would add; reads only. */
+async function hostCredentialHits(target: SSHConnectionTarget, cwd: string, signal?: AbortSignal): Promise<string[]> {
+	// A scratch index stages untracked files for the diff without touching the host's own index.
+	const script = [
+		"set -e",
+		`cd ${q(cwd)}`,
+		"index=$(mktemp); trap 'rm -f \"$index\"' EXIT",
+		'cp "$(git rev-parse --git-path index)" "$index" 2>/dev/null || true',
+		"GIT_INDEX_FILE=$index git add -A",
+		"GIT_INDEX_FILE=$index git diff --cached --no-color --no-ext-diff",
+	].join("\n");
+	try {
+		return credentialsInDiff(await runRemoteCommand(target, script, { signal, timeoutMs: REMOTE_TIMEOUT_MS }));
+	} catch (error) {
+		throw new TeleportError(
+			`Could not scan the uncommitted changes on ${target.name}: ${errorMessage(error).trim()}`,
+		);
+	}
 }
 
 /**
@@ -270,13 +470,23 @@ export async function teleportSession(
 	const release = new FileSessionStorage().claimSession(id, sessionFile);
 	if (!release) throw new TeleportError("Another omp process took over this session.");
 	try {
-		// The interrupted turn may have edited or committed files while the host was checked.
-		const local = await localHead(cwd, signal);
-		if (local?.dirty) throw new TeleportError("The interrupted turn left uncommitted changes here.");
-		if (local?.head !== plan.head) {
-			throw new TeleportError("The checkout moved to another commit while the host was checked.");
+		// Committed only now: the interrupted turn may have changed files until the teardown.
+		const repo = vcs.git(cwd);
+		const notes: string[] = [];
+		if (repo) {
+			const pushed = await pushCheckout(repo, plan.target.name, id, signal);
+			notes.push(...pushed.notes);
+			const script = hostSyncScript({ cwd: plan.cwd, branch: pushed.branch, head: pushed.head, stamp: stamp() });
+			try {
+				const output = await runRemoteCommand(plan.target, script, { signal, timeoutMs: REMOTE_TIMEOUT_MS });
+				notes.push(...notesOf(output).map(note => `${plan.target.name}: ${note}`));
+			} catch (error) {
+				throw new TeleportError(
+					`Could not check out ${pushed.branch} on ${plan.target.name}: ${errorMessage(error).trim()}`,
+				);
+			}
 		}
-		return await transfer(plan, sessionFile, id, signal);
+		return { ...(await transfer(plan, sessionFile, id, signal)), notes };
 	} finally {
 		release();
 	}
@@ -287,7 +497,7 @@ async function transfer(
 	sessionFile: string,
 	id: string,
 	signal?: AbortSignal,
-): Promise<TeleportResult> {
+): Promise<Omit<TeleportResult, "notes">> {
 	const host = plan.target.name;
 	await using tmp = await TempDir.create("@omp-teleport-");
 	const archive = path.join(tmp.path(), "session.tar");
