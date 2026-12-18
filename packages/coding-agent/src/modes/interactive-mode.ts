@@ -6928,7 +6928,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				multiplexing: cfgSshMultiplexing.get(this.settings),
 			});
 		} catch (error) {
-			this.showError(`Cannot teleport: ${errorMessage(error)}`);
+			const report = `Cannot teleport to ${host}: ${errorMessage(error)}`;
+			this.showError(report);
+			// The agent gets the report too (with the next prompt), so "fix it" can be asked here.
+			await this.session.sendCustomMessage(
+				{ customType: "teleport-report", content: report, display: false },
+				{ deliverAs: "nextTurn" },
+			);
 			return;
 		}
 		if (this.#isShuttingDown) return;

@@ -4,14 +4,17 @@
  * {@link prepareTeleport} checks the host while the session still runs, so a refusal leaves it
  * untouched. {@link teleportSession} runs once the session was torn down as a process exit (as
  * `/restart` does): the interrupted turn and its subagents then go on through `omp --restore` on
- * the host, in a new Tern session there. Only the session travels; both checkouts must already be
- * at the same commit with no uncommitted tracked changes.
+ * the host, in a new Tern session there. Only the session travels: both checkouts must already be
+ * at the same commit with no uncommitted tracked changes, and the host must run the same omp, Tern
+ * and enabled plugins. Every difference is reported at once, so it can be fixed from this session.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { errorMessage, NonZeroExitError, TempDir } from "@oh-my-pi/pi-utils";
+import { $which, errorMessage, NonZeroExitError, TempDir, VERSION } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
+import { PluginManager } from "../extensibility/plugins/manager";
 import type { SSHConnectionTarget } from "../ssh/connection-manager";
 import { remoteHomeDirectory, runRemoteCommand, writeRemoteFile } from "../ssh/file-transfer";
 import { quotePosixArgument as q } from "../utils/shell-quote";
@@ -59,15 +62,48 @@ export interface TeleportResult {
 	warning?: string;
 }
 
-/** Local checkout's HEAD, refusing uncommitted tracked changes; `undefined` outside a git checkout. */
-async function cleanLocalHead(cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+/** Local checkout's HEAD and whether tracked files changed; `undefined` outside a git checkout. */
+async function localHead(cwd: string, signal?: AbortSignal): Promise<{ head: string; dirty: boolean } | undefined> {
 	const repo = vcs.git(cwd);
 	if (!repo) return undefined;
 	const [head, status] = await Promise.all([repo.headSha(signal), repo.statusSummary(signal)]);
-	if (status.staged + status.unstaged > 0) {
-		throw new TeleportError("Commit or stash local changes first: /teleport moves the session, not the files.");
+	return { head: head ?? "", dirty: status.staged + status.unstaged > 0 };
+}
+
+/** This machine's `tern --version`; `undefined` without Tern here (nothing to match). */
+async function localTernVersion(): Promise<string | undefined> {
+	const tern = $which("tern");
+	if (!tern) return undefined;
+	const result = await $`${tern} --version`.quiet().nothrow();
+	return result.exitCode === 0 ? result.text().trim() : undefined;
+}
+
+/** Enabled plugins as `name → version`, from `omp plugin list --json`'s `npm` list or {@link PluginManager.list}. */
+function enabledPlugins(plugins: readonly { name: string; version: string; enabled?: boolean }[]): Map<string, string> {
+	return new Map(plugins.filter(plugin => plugin.enabled !== false).map(plugin => [plugin.name, plugin.version]));
+}
+
+/** Report lines for what differs between this machine (`here`) and the host (`there`). */
+export function toolsetDifferences(
+	here: { omp: string; tern?: string; plugins: Map<string, string> },
+	there: { omp?: string; tern?: string; plugins?: Map<string, string> },
+): string[] {
+	const lines: string[] = [];
+	const differ = (label: string, a: string | undefined, b: string | undefined) => {
+		if (a !== b) lines.push(`${label}: here ${a ?? "not installed"}, there ${b ?? "not installed"}`);
+	};
+	differ("omp", here.omp, there.omp);
+	if (here.tern !== undefined) differ("tern", here.tern, there.tern);
+	// Without omp there, its plugins are moot until it is installed.
+	if (there.omp === undefined) return lines;
+	if (!there.plugins) {
+		lines.push("plugins: could not list them there (`omp plugin list --json` failed)");
+		return lines;
 	}
-	return head ?? "";
+	for (const name of [...new Set([...here.plugins.keys(), ...there.plugins.keys()])].sort()) {
+		differ(`plugin ${name}`, here.plugins.get(name), there.plugins.get(name));
+	}
+	return lines;
 }
 
 const REMOTE_TIMEOUT_MS = 2 * 60_000;
@@ -110,7 +146,7 @@ export function remoteCwdFor(cwd: string, remoteHome: string, requested?: string
 function parseFacts(output: string): Map<string, string> {
 	const facts = new Map<string, string>();
 	for (const line of output.split("\n")) {
-		const match = /^(missing|omp|tern|shell|head|dirty)=(.*)$/.exec(line.trim());
+		const match = /^(missing|omp|tern|ompv|ternv|plugins|shell|head|dirty)=(.*)$/.exec(line.trim());
 		if (match) facts.set(match[1], match[2]);
 	}
 	return facts;
@@ -121,10 +157,22 @@ function executable(value: string | undefined): string | undefined {
 	return value?.startsWith("/") ? value : undefined;
 }
 
+/** The host's enabled plugins from `omp plugin list --json` (newlines stripped); `undefined` if unreadable. */
+function remotePlugins(json: string | undefined): Map<string, string> | undefined {
+	if (!json) return undefined;
+	try {
+		const listed: { npm?: { name: string; version: string; enabled?: boolean }[] } = JSON.parse(json);
+		return listed.npm ? enabledPlugins(listed.npm) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
- * Check `host` can take this session: SSH works, the target directory exists, omp and tern are on
- * its login PATH, and when `cwd` is a git checkout, both sides sit on the same commit with no
- * uncommitted tracked changes. Throws {@link TeleportError} naming what to fix.
+ * Check `host` can take this session: SSH works and the target directory exists; the host runs the
+ * same omp, Tern and enabled plugins as here (from its login PATH); and when `cwd` is a git
+ * checkout, both sides sit on the same commit with no uncommitted tracked changes. Throws
+ * {@link TeleportError} listing every difference to fix.
  */
 export async function prepareTeleport(
 	host: string,
@@ -138,16 +186,25 @@ export async function prepareTeleport(
 	let home: string;
 	let facts: Map<string, string>;
 	let remoteCwd: string;
+	const [localState, localTern, localPlugins] = await Promise.all([
+		localHead(cwd, signal),
+		localTernVersion(),
+		new PluginManager(cwd).list(),
+	]);
+	const localToolset = { omp: VERSION, tern: localTern, plugins: enabledPlugins(localPlugins) };
 	try {
 		home = await remoteHomeDirectory(target, { signal, timeoutMs: REMOTE_TIMEOUT_MS });
 		remoteCwd = remoteCwdFor(cwd, home, options.requestedCwd);
 		const preflight = [
 			`cd -- ${q(remoteCwd)} 2>/dev/null || { echo missing=1; exit 0; }`,
 			// The verified transfer shell may not read the profile that sets PATH; ask the login shell too.
-			`echo "omp=$(command -v omp || "$SHELL" -lc 'command -v omp')"`,
-			`echo "tern=$(command -v tern || "$SHELL" -lc 'command -v tern')"`,
-			'echo "shell=$SHELL"',
-			'echo "head=$(git rev-parse --verify -q HEAD 2>/dev/null)"',
+			`omp=$(command -v omp || "$SHELL" -lc 'command -v omp')`,
+			`tern=$(command -v tern || "$SHELL" -lc 'command -v tern')`,
+			// printf, not echo: some shells' echo expands the backslash escapes JSON carries.
+			`printf 'omp=%s\\ntern=%s\\nshell=%s\\n' "$omp" "$tern" "$SHELL"`,
+			`case $omp in /*) printf 'ompv=%s\\nplugins=%s\\n' "$("$omp" --version 2>/dev/null | head -n 1)" "$("$omp" plugin list --json 2>/dev/null | tr -d '\\n')";; esac`,
+			`case $tern in /*) printf 'ternv=%s\\n' "$("$tern" --version 2>/dev/null | head -n 1)";; esac`,
+			'printf "head=%s\\n" "$(git rev-parse --verify -q HEAD 2>/dev/null)"',
 			"git diff --quiet HEAD -- 2>/dev/null || echo dirty=1",
 		].join("\n");
 		facts = parseFacts(await runRemoteCommand(target, preflight, { signal, timeoutMs: REMOTE_TIMEOUT_MS }));
@@ -158,22 +215,41 @@ export async function prepareTeleport(
 	const where = `${host}:${remoteCwd}`;
 	if (facts.has("missing")) throw new TeleportError(`${where} does not exist; pass --cwd <remote-dir>.`);
 	const omp = executable(facts.get("omp"));
-	if (!omp) throw new TeleportError(`omp is not on ${host}'s login PATH.`);
 	const tern = executable(facts.get("tern"));
-	if (!tern) throw new TeleportError(`tern is not on ${host}'s login PATH.`);
-
-	const head = await cleanLocalHead(cwd, signal);
-	if (head !== undefined) {
+	// `omp --version` prints `omp/<version>`.
+	const problems = toolsetDifferences(localToolset, {
+		omp: omp ? facts.get("ompv")?.split("/").pop() || "unknown version" : undefined,
+		tern: tern ? facts.get("ternv") || "unknown version" : undefined,
+		plugins: remotePlugins(facts.get("plugins")),
+	});
+	// Tern runs the session there even when this machine has none to compare with.
+	if (!tern && localToolset.tern === undefined) problems.push("tern: not installed there");
+	if (localState) {
 		const remoteHead = facts.get("head");
-		if (!remoteHead) throw new TeleportError(`${where} is not a git checkout.`);
-		if (facts.has("dirty")) throw new TeleportError(`${where} has uncommitted changes; commit or stash them there.`);
-		if (remoteHead !== head) {
-			throw new TeleportError(
-				`${where} is at ${remoteHead.slice(0, 12)}, this checkout at ${head.slice(0, 12) || "no commit"}; check out the same commit there first.`,
+		if (localState.dirty) problems.push("this checkout has uncommitted changes; commit or stash them here");
+		if (!remoteHead) problems.push(`${where} is not a git checkout`);
+		else if (facts.has("dirty")) problems.push(`${where} has uncommitted changes; commit or stash them there`);
+		else if (remoteHead !== localState.head) {
+			problems.push(
+				`git: here ${localState.head.slice(0, 12) || "no commit"}, there ${remoteHead.slice(0, 12)}; check out the same commit on both`,
 			);
 		}
 	}
-	return { target, home, cwd: remoteCwd, omp, tern, shell: executable(facts.get("shell")) ?? "/bin/sh", head };
+	if (problems.length > 0 || !omp || !tern) {
+		// `omp`/`tern` missing always left a problem line; the check narrows their types.
+		throw new TeleportError(
+			`${host} does not match this machine; fix these, then /teleport again:\n${problems.map(line => `- ${line}`).join("\n")}`,
+		);
+	}
+	return {
+		target,
+		home,
+		cwd: remoteCwd,
+		omp,
+		tern,
+		shell: executable(facts.get("shell")) ?? "/bin/sh",
+		head: localState?.head,
+	};
 }
 
 /**
@@ -195,7 +271,9 @@ export async function teleportSession(
 	if (!release) throw new TeleportError("Another omp process took over this session.");
 	try {
 		// The interrupted turn may have edited or committed files while the host was checked.
-		if ((await cleanLocalHead(cwd, signal)) !== plan.head) {
+		const local = await localHead(cwd, signal);
+		if (local?.dirty) throw new TeleportError("The interrupted turn left uncommitted changes here.");
+		if (local?.head !== plan.head) {
 			throw new TeleportError("The checkout moved to another commit while the host was checked.");
 		}
 		return await transfer(plan, sessionFile, id, signal);
