@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `supermemory` memory backend (Supermemory v5): automatic recall and retention, `recall`/`retain`/`learn`/`memory_edit` and `read memory://<id>`; explicit `retain`/`learn` writes are queued for retry when the server is unreachable ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
+- Added the plugin host companion `ctx.workspaceLifecycle` (apiVersion 1): isolated-workspace leases, explicit gated release and release gates. A gate hold, a failed capture or a failed teardown keeps (holds) the workspace instead of removing it, and a stale generation or a reused slot holds rather than deletes
+- Added `omp debug heap <pid>`: writes a running session's main-thread V8 heap snapshot (owner-only, for Chrome DevTools) to find what holds its memory
+- Added the task `baseline` field (flat or per `tasks[]` item): the commit-ish an isolated spawn starts from exactly (implies `isolated`); an unresolvable baseline fails the spawn instead of copying the working tree, and an ovnfs checkout moved to an explicit baseline is diffed against a fresh baseline rather than its capture
+
+### Changed
+
+- A finished kept-alive isolated subagent can be messaged while its workspace lease is live; an aborted isolated subagent is never offered as resumable
+
+### Fixed
+
+- A finished subagent's progress no longer keeps a large final reply in memory for the parent session's lifetime
+- Session teardown waits up to 60 seconds (from teardown start) for an agent whose isolated workspace release runs plugin gates, and holds a signal exit open only for those; a lease still unsettled at that bound is persisted `held` and never removed afterwards. Ungated isolated releases keep upstream's signal-exit cleanup ([#18519](https://github.com/can1357/oh-my-pi/issues/18519))
+- Workspace-lifecycle plugin gates and lease inventory include nested worker-owned isolated tasks; a dead worker holds its workspace rather than silently losing ownership. Each extension's `ctx.workspaceLifecycle` is bound to that extension, so a gate the same extension registers on main and in worker threads runs once per release; a gate from an extension only a worker loaded still runs, and another thread's registration takes over when the running one unsubscribes or its worker exits
+- Isolated workspaces remain protected when their lease changes during release gates or persistence, and reused workspace slots keep the newest ownership record
+- `worktree.onExit` removal of a session-owned worktree, `force` included, runs the workspace-lifecycle release gates first and keeps the worktree when a gate holds or fails, when the gates do not finish within the 60-second workspace release bound (shared by all worktrees of one exit), when the worktree changed while they ran, or while an unreleased isolated task workspace forked from it exists. The hold is persisted as a `held` workspace lease in the source repository's git dir (`.git/omp-session-worktrees/<name>/.omp-workspace-lease.json`), never inside the worktree; without gates or dependent workspaces it removes as before
+- ovnfs lifecycle leases retain the separate ownership record path and report failed checkout cleanup as a hold
+- The 60-second workspace release bound at shutdown is a referenced timer, so it fires and persists `held` even when a release waits only on work that would not keep the process alive. A worker-homed subagent whose teardown is still unanswered once every shutdown bound, and the latest deadline of any overlapping shutdown, has elapsed has its worker ended; if it had already closed, the workspace leases its worker still owns are persisted `held` instead, so the process can still exit. A gated release is decided at the workspace deadline itself, even when the agent deadline is later
+- A kept-alive isolated subagent hosted on a worker thread stays resumable in its leased checkout after it is parked (idle TTL or `task.maxIdleAgents`): its worker is kept until that workspace lease settles, instead of retiring after 60 idle seconds and taking the only reviver for the checkout with it
+- A worker-homed subagent whose park was still disposing at shutdown is also ended once every shutdown bound has elapsed, like one disposed by the shutdown itself, including when another agent took its id meanwhile (that agent is released, not ended)
+- A session that spawns many isolated subagents no longer grows by each one's workspace snapshot (its staged, unstaged and untracked changes when it started): a finished, parked or released isolated run keeps the snapshot on disk beside its workspace instead of in memory, and no longer holds on to its launch request
+- A Supermemory `/memory clear` stays in effect when the session is resumed, or switched away from and back to, before its next prompt: no system prompt saved before the clear is restored
+- Changing `memory.backend` or `supermemory.scoping`, or moving to another repository under per-project Supermemory scoping, rebuilds the system prompt at once, even while the prompt cache is warm: the old memory block is no longer sent, and the new backend's first-turn recall is included. Other memory setting changes are still held while the prompt cache is warm, like other prompt inputs
+- A saved system prompt is restored on resume or session switch only under the memory backend it was saved with and, for Supermemory, the same server, account and namespace; one saved without that record (by a build that does not write it) is rebuilt once
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
@@ -84,32 +111,6 @@
 ### Removed
 
 - Removed the Factory Droid provider (`factory-droid`), its `/login factory-droid` sign-in, and its credit-rate badges from the model picker ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
-### Added
-
-- Added the `supermemory` memory backend (Supermemory v5): automatic recall and retention, `recall`/`retain`/`learn`/`memory_edit` and `read memory://<id>`; explicit `retain`/`learn` writes are queued for retry when the server is unreachable ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
-- Added the plugin host companion `ctx.workspaceLifecycle` (apiVersion 1): isolated-workspace leases, explicit gated release and release gates. A gate hold, a failed capture or a failed teardown keeps (holds) the workspace instead of removing it, and a stale generation or a reused slot holds rather than deletes
-- Added `omp debug heap <pid>`: writes a running session's main-thread V8 heap snapshot (owner-only, for Chrome DevTools) to find what holds its memory
-- Added the task `baseline` field (flat or per `tasks[]` item): the commit-ish an isolated spawn starts from exactly (implies `isolated`); an unresolvable baseline fails the spawn instead of copying the working tree, and an ovnfs checkout moved to an explicit baseline is diffed against a fresh baseline rather than its capture
-
-### Changed
-
-- A finished kept-alive isolated subagent can be messaged while its workspace lease is live; an aborted isolated subagent is never offered as resumable
-
-### Fixed
-
-- A finished subagent's progress no longer keeps a large final reply in memory for the parent session's lifetime
-- Session teardown waits up to 60 seconds (from teardown start) for an agent whose isolated workspace release runs plugin gates, and holds a signal exit open only for those; a lease still unsettled at that bound is persisted `held` and never removed afterwards. Ungated isolated releases keep upstream's signal-exit cleanup ([#18519](https://github.com/can1357/oh-my-pi/issues/18519))
-- Workspace-lifecycle plugin gates and lease inventory include nested worker-owned isolated tasks; a dead worker holds its workspace rather than silently losing ownership. Each extension's `ctx.workspaceLifecycle` is bound to that extension, so a gate the same extension registers on main and in worker threads runs once per release; a gate from an extension only a worker loaded still runs, and another thread's registration takes over when the running one unsubscribes or its worker exits
-- Isolated workspaces remain protected when their lease changes during release gates or persistence, and reused workspace slots keep the newest ownership record
-- `worktree.onExit` removal of a session-owned worktree, `force` included, runs the workspace-lifecycle release gates first and keeps the worktree when a gate holds or fails, when the gates do not finish within the 60-second workspace release bound (shared by all worktrees of one exit), when the worktree changed while they ran, or while an unreleased isolated task workspace forked from it exists. The hold is persisted as a `held` workspace lease in the source repository's git dir (`.git/omp-session-worktrees/<name>/.omp-workspace-lease.json`), never inside the worktree; without gates or dependent workspaces it removes as before
-- ovnfs lifecycle leases retain the separate ownership record path and report failed checkout cleanup as a hold
-- The 60-second workspace release bound at shutdown is a referenced timer, so it fires and persists `held` even when a release waits only on work that would not keep the process alive. A worker-homed subagent whose teardown is still unanswered once every shutdown bound, and the latest deadline of any overlapping shutdown, has elapsed has its worker ended; if it had already closed, the workspace leases its worker still owns are persisted `held` instead, so the process can still exit. A gated release is decided at the workspace deadline itself, even when the agent deadline is later
-- A kept-alive isolated subagent hosted on a worker thread stays resumable in its leased checkout after it is parked (idle TTL or `task.maxIdleAgents`): its worker is kept until that workspace lease settles, instead of retiring after 60 idle seconds and taking the only reviver for the checkout with it
-- A worker-homed subagent whose park was still disposing at shutdown is also ended once every shutdown bound has elapsed, like one disposed by the shutdown itself, including when another agent took its id meanwhile (that agent is released, not ended)
-- A session that spawns many isolated subagents no longer grows by each one's workspace snapshot (its staged, unstaged and untracked changes when it started): a finished, parked or released isolated run keeps the snapshot on disk beside its workspace instead of in memory, and no longer holds on to its launch request
-- A Supermemory `/memory clear` stays in effect when the session is resumed, or switched away from and back to, before its next prompt: no system prompt saved before the clear is restored
-- Changing `memory.backend` or `supermemory.scoping`, or moving to another repository under per-project Supermemory scoping, rebuilds the system prompt at once, even while the prompt cache is warm: the old memory block is no longer sent, and the new backend's first-turn recall is included. Other memory setting changes are still held while the prompt cache is warm, like other prompt inputs
-- A saved system prompt is restored on resume or session switch only under the memory backend it was saved with and, for Supermemory, the same server, account and namespace; one saved without that record (by a build that does not write it) is rebuilt once
 
 ## [19.8.2] - 2026-12-18
 
