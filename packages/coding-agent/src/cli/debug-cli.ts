@@ -20,6 +20,8 @@ import { writeFileAtomically } from "../utils/atomic-file";
 
 /** Wait for a non-profile action, and beyond the window for `profile`, when `--timeout` is not given. */
 const DEFAULT_TIMEOUT_SECONDS = 60;
+/** A multi-GB heap takes minutes to snapshot. */
+const HEAP_TIMEOUT_SECONDS = 900;
 const POLL_MS = 100;
 
 /** Parsed `omp debug` invocation. */
@@ -60,7 +62,8 @@ export async function requestDebugAction(args: DebugCommandArgs, dir?: string): 
 	if (!isPidAlive(pid)) throw new Error(`No process with pid ${pid}`);
 	const seconds =
 		args.action === "profile" ? validateProfileSeconds(args.seconds ?? DEFAULT_PROFILE_SECONDS) : undefined;
-	const timeoutSeconds = args.timeoutSeconds ?? (seconds ?? 0) + DEFAULT_TIMEOUT_SECONDS;
+	const timeoutSeconds =
+		args.timeoutSeconds ?? (args.action === "heap" ? HEAP_TIMEOUT_SECONDS : (seconds ?? 0) + DEFAULT_TIMEOUT_SECONDS);
 	if (!(timeoutSeconds > 0)) throw new Error(`--timeout must be positive, got ${timeoutSeconds}`);
 	const refusal = await checkDebugTarget(pid, dir);
 	if (refusal) throw new Error(refusal);

@@ -69,7 +69,7 @@ describe("handleDebugSignal", () => {
 			pid: PID,
 			dir,
 			reportsDir,
-			runners: { profile: runner, report: runner, memory: runner },
+			runners: { profile: runner, report: runner, memory: runner, heap: runner },
 		});
 
 		expect(seen).toEqual([`memory:${reportsDir}`]);
@@ -105,7 +105,7 @@ describe("handleDebugSignal", () => {
 			pid: PID,
 			dir,
 			reportsDir,
-			runners: { profile: failing, report: failing, memory: failing },
+			runners: { profile: failing, report: failing, memory: failing, heap: failing },
 		});
 		expect(await readDone()).toEqual({ ok: false, action: "report", error: "boom" });
 	});
@@ -118,7 +118,7 @@ describe("handleDebugSignal", () => {
 			await gate.promise;
 			return { path: "/slow" };
 		};
-		const runners = { profile: slow, report: slow, memory: slow };
+		const runners = { profile: slow, report: slow, memory: slow, heap: slow };
 		await fs.mkdir(dir, { recursive: true });
 		await Bun.write(debugRequestPath(PID, dir), JSON.stringify({ action: "report", id: "first" }));
 		const first = handleDebugSignal({ pid: PID, dir, reportsDir, runners });
@@ -149,6 +149,26 @@ describe("handleDebugSignal", () => {
 		expect(parseCpuProfile(await Bun.file(path.join(captureDir, "main.cpuprofile")).text())).not.toBeNull();
 		expect(await Bun.file(path.join(captureDir, "summary.md")).text()).toContain("## main");
 	});
+
+	it("heap writes an owner-only V8 heap snapshot that DevTools can load", async () => {
+		// A small child process: snapshotting this runner would capture (and parse) every loaded suite.
+		const probe = path.resolve(import.meta.dir, "..", "fixtures", "debug-heap-probe.ts");
+		const proc = Bun.spawn([process.execPath, probe, dir, reportsDir], { stdout: "pipe", stderr: "pipe" });
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		const { ok, file, mode, nodeFields, nodes } = JSON.parse(stdout);
+
+		expect(ok).toBe(true);
+		expect(path.dirname(file)).toBe(reportsDir);
+		// It holds raw memory, credentials included: nobody but the owner may read it.
+		expect(mode).toBe(0o600);
+		expect(nodeFields).toContain("self_size");
+		expect(nodes).toBeGreaterThan(0);
+	}, 60_000);
 });
 
 describe("omp debug target check", () => {

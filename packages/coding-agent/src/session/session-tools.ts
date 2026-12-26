@@ -569,6 +569,11 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/**
+	 * The memory the head was rendered with (`SessionMemory.promptIdentity`: backend and Supermemory recall
+	 * scope); a resume restores the head only under the same one. Absent in older entries, which are not restored.
+	 */
+	readonly memory?: string;
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -591,6 +596,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const memory = typeof data.memory === "string" ? data.memory : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -599,6 +605,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			memory,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -620,6 +627,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		memory,
 		...headHashes(systemPrompt, restored),
 	};
 }

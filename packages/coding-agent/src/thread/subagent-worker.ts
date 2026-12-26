@@ -31,7 +31,7 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { exportLaunchDotenvNames, filterProcessEnv, getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
@@ -108,11 +108,13 @@ function isFrame(value: unknown): value is RpcFrame {
 }
 
 function spawnBunWorker(entry: URL | undefined): Worker {
-	if (entry) return new Worker(entry.href, { type: "module" });
+	const env = filterProcessEnv(process.env);
+	exportLaunchDotenvNames(env);
+	if (entry) return new Worker(entry.href, { type: "module", env });
 	const hostEntry = workerHostEntry();
 	return hostEntry
-		? new Worker(hostEntry, { type: "module", argv: [SUBAGENT_WORKER_ARG] })
-		: new Worker(new URL("./subagent-worker-entry.ts", import.meta.url).href, { type: "module" });
+		? new Worker(hostEntry, { type: "module", argv: [SUBAGENT_WORKER_ARG], env })
+		: new Worker(new URL("./subagent-worker-entry.ts", import.meta.url).href, { type: "module", env });
 }
 
 function defaultWorkerServices(): readonly ThreadService[] {
@@ -315,6 +317,8 @@ export class SubagentWorker implements WorkerPeer {
 	#die(reason: string): void {
 		if (this.#exitReason !== undefined) return;
 		this.#exitReason = reason;
+		// A worker ended while main still held a ref to it (abandon at a shutdown bound) must not keep the process alive.
+		this.#worker.unref();
 		this.#worker.terminate();
 		this.#handshake.reject(new Error(`Subagent worker ${this.threadId} exited before ready: ${reason}`));
 		this.link.close(reason);

@@ -320,6 +320,7 @@ import {
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
+import { RECALL_CLEAR_ENTRY_TYPE, type SupermemorySessionState } from "../supermemory/state";
 import { toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
@@ -1057,6 +1058,12 @@ interface BranchPromptCacheScan {
 	byModel: Map<string, BranchPromptCacheObservation>;
 }
 
+/** The newest committed head a branch persisted for a model, and whether a resume may restore it. */
+interface SentHead {
+	readonly head: PersistedHead;
+	readonly restorable: boolean;
+}
+
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
 function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	const { branch } = scan;
@@ -1697,9 +1704,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#replyPendingFor: string | undefined;
 	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold into a transcript without replies. */
 	#replySettled = false;
-	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
+	/** {@link #sentHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
 	#persistedHeadMemo:
-		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
+		| { branch: WeakRef<object>; length: number; key: string; memory: string; sent: SentHead | undefined }
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
@@ -1980,6 +1987,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
+	#supermemorySessionState: SupermemorySessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
 	/** The main loop's provider request in flight, traced for the transcript's connection line. */
@@ -3228,16 +3236,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setHindsightSessionState: state => this.setHindsightSessionState(state),
 			getMnemopiSessionState: () => this.getMnemopiSessionState(),
 			takeMnemopiSessionState: () => setMnemopiSessionState(this, undefined),
+			getSupermemorySessionState: () => this.getSupermemorySessionState(),
+			setSupermemorySessionState: state => this.setSupermemorySessionState(state),
 			restoreBaseSystemPromptBeforeMemoryPromotion: prompt => {
 				this.#tools.restoreBaseSystemPrompt(prompt, this.#tools.systemPromptSources, { apply: true });
 			},
 			proposeHeadRefresh: () => this.#tools.proposeHeadRefresh(),
+			forceHeadFold: () => this.forceHeadFold(),
 			replaceMemoryTools: tools => this.#tools.replaceMemoryTools(tools),
 		};
 		this.#memory = new SessionMemory(memoryHost, {
 			memoryEnabled: this.memoryEnabled,
 			memoryAgentDir: config.memoryAgentDir,
 			memoryTaskDepth: config.memoryTaskDepth,
+			parentSupermemoryScope: config.parentSupermemoryScope,
 			createMemoryTools: config.createMemoryTools,
 		});
 		// Resolve the wire service-tier per request so the Fireworks Priority
@@ -4506,6 +4518,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	getMnemopiSessionState(): MnemopiSessionState | undefined {
 		return getMnemopiSessionState(this);
+	}
+
+	getSupermemorySessionState(): SupermemorySessionState | undefined {
+		return this.#supermemorySessionState;
+	}
+
+	setSupermemorySessionState(state: SupermemorySessionState | undefined): SupermemorySessionState | undefined {
+		const previous = this.#supermemorySessionState;
+		this.#supermemorySessionState = state;
+		return previous;
 	}
 
 	/** TTSR manager for time-traveling stream rules */
@@ -7977,7 +7999,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** How the live head differs from the head the branch last sent `model`, read off its persisted entry. */
 	#headChangeSinceSent(model: Model): ObservedPromptCacheEntry["change"] {
-		const sent = this.#persistedHeadFor(model);
+		const sent = this.#sentHeadFor(model)?.head;
 		const live = this.#tools.committedHead;
 		if (!sent || !live || sent.modelKey !== live.modelKey) return undefined;
 		if (sent.promptHash !== live.promptHash) return { kind: "system-prompt" };
@@ -8050,26 +8072,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/** The newest head persisted on this branch for `model`, kept so a resumed transcript keeps its bytes. */
+	/** The newest head persisted on this branch for `model` when it may be restored, so a resumed transcript keeps its bytes. */
 	#persistedHeadFor(model: Model | undefined): PersistedHead | undefined {
+		const sent = this.#sentHeadFor(model);
+		return sent?.restorable ? sent.head : undefined;
+	}
+
+	/**
+	 * The newest head persisted on this branch for `model` (the last one sent to it), and whether it may be
+	 * restored: only a head rendered with the session's current memory (`SessionMemory.promptIdentity`; a head
+	 * without one is unknown) and not followed by a Supermemory `/memory clear` (it may carry the cleared recall).
+	 */
+	#sentHeadFor(model: Model | undefined): SentHead | undefined {
 		if (!model) return undefined;
 		const key = wireModelKey(model);
 		const branch = this.sessionManager.getBranchView();
+		const memory = this.#memory.promptIdentity;
 		const memo = this.#persistedHeadMemo;
-		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
-		let head: PersistedHead | undefined;
+		if (
+			memo?.branch.deref() === branch &&
+			memo.length === branch.length &&
+			memo.key === key &&
+			memo.memory === memory
+		) {
+			return memo.sent;
+		}
+		let sent: SentHead | undefined;
+		let cleared = false;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary") break;
-			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+			if (entry.type !== "custom") continue;
+			if (entry.customType === RECALL_CLEAR_ENTRY_TYPE) cleared = true;
+			if (entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
-				head = found;
+				sent = { head: found, restorable: !cleared && found.memory === memory };
 				break;
 			}
 		}
-		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
-		return head;
+		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, memory, sent };
+		return sent;
 	}
 
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
@@ -8210,6 +8253,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			memory: this.#memory.promptIdentity,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -9042,6 +9086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const hindsightState = this.getHindsightSessionState();
 		const mnemopiState = setMnemopiSessionState(this, undefined);
+		const supermemoryState = this.setSupermemorySessionState(undefined);
 		// Bound the wait for a just-fired sharpshooter extraction before dropping
 		// its subscriptions, so print-mode exits don't cut queued-delta writes.
 		const sharpshooterFlushed = flushSharpshooterExtraction(this, options.mnemopiConsolidateTimeoutMs);
@@ -9061,6 +9106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#disconnectOwnedMcp(),
 			advisorRecorderClosed,
 			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
+			supermemoryState?.dispose() ?? Promise.resolve(),
 			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
 			sharpshooterFlushed,
 		]);
@@ -9334,14 +9380,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Re-prime the advisors across the conversation boundary and undo any
 		// memory promotion so the next turn rebuilds from the base system prompt.
 		this.#advisors.resetSessionState();
-		await this.#memory.resetContextForNewTranscript();
-
 		// Record a durable boundary on the persisted branch. The collapsed live
 		// transcript and the model-context rebuild start emission after the latest
 		// boundary, so a rebuild across a `/clear` (theme change, focus attach,
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
+		// Memory retention re-derives its start from it, so it lands first.
 		this.sessionManager.appendResetBoundary();
+		await this.#memory.resetContextForNewTranscript();
 
 		resetCapabilities();
 		this.#transcriptEpoch++;

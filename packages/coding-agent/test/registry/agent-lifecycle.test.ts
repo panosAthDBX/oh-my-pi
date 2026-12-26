@@ -319,9 +319,11 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("tombstoning a parked agent during revive prevents the stale session from attaching", async () => {
+		// The kill writes `<sessionFile>.tombstone`: keep it in an owned temp dir, not shared /tmp.
+		using tempDir = TempDir.createSync("@omp-lifecycle-revive-killed-");
 		const gate = Promise.withResolvers<void>();
 		const revived = makeSessionStub();
-		const ref = sub("Revive-Killed");
+		const ref = sub("Revive-Killed", { sessionFile: path.join(tempDir.path(), "Revive-Killed.jsonl") });
 		const revive = async () => {
 			await gate.promise;
 			return revived.session;
@@ -481,6 +483,42 @@ describe("AgentLifecycleManager", () => {
 		expect(sibling.disposeCalls()).toBe(1);
 		stuck.finish.resolve();
 		await flushAsync();
+	});
+
+	it.each([
+		{ name: "its ref unchanged", replace: false },
+		{ name: "its ref replaced since", replace: true },
+	])("abandons a session still disposing for a park once the shutdown bound expires ($name)", async ({ replace }) => {
+		// A worker-homed session whose home never answers the park's dispose: only `abandon` ends that wait.
+		const parking = gatedSessionStub();
+		const abandoned: string[] = [];
+		Object.assign(parking.session, { abandon: () => abandoned.push("parked") });
+		const ref = registerIdleSub("parking-Sub", parking.session);
+		lifecycle.adopt("parking-Sub", { idleTtlMs: 0 }, ref);
+		const parked = lifecycle.park("parking-Sub");
+		await parking.disposing.promise;
+		// The park detached the session from its ref before awaiting the dispose.
+		expect(ref.session).toBeNull();
+		const replacement = makeSessionStub();
+		if (replace) {
+			// A roster scan or respawn takes the id while the old park still waits on its home.
+			registry.unregister("parking-Sub", ref);
+			Object.assign(replacement.session, { abandon: () => abandoned.push("replacement") });
+			lifecycle.adopt("parking-Sub", { idleTtlMs: 0 }, registerIdleSub("parking-Sub", replacement.session));
+		}
+
+		vi.useFakeTimers();
+		const disposed = lifecycle.dispose(Date.now() + 50, Date.now() + 50);
+		// Answered releases (the replacement's) finish within the bound; only then does it expire.
+		await flushAsync();
+		await flushAsync();
+		vi.advanceTimersByTime(50);
+		await disposed;
+
+		expect(abandoned).toEqual(["parked"]);
+		expect(replacement.disposeCalls()).toBe(replace ? 1 : 0);
+		parking.finish.resolve();
+		await parked;
 	});
 
 	it("a delayed release cannot remove or mutate a replacement ref with the same id", async () => {

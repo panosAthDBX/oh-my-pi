@@ -65,7 +65,7 @@ export const configHelp = { description: "Manage configuration settings" } satis
 
 export const debugHelp = {
 	description:
-		"Profile, dump a report bundle, or collect memory stats of a running omp from another terminal (SIGUSR2; results in ~/.omp/reports). Signals only an omp session that advertises the handler in ~/.omp/debug/<pid>.ready. The target's main event loop must come back to answer: a wedged main thread cannot",
+		"Profile, dump a report bundle, collect memory stats, or write a heap snapshot of a running omp from another terminal (SIGUSR2; results in ~/.omp/reports). Signals only an omp session that advertises the handler in ~/.omp/debug/<pid>.ready. The target's main event loop must come back to answer: a wedged main thread cannot",
 } satisfies CommandMetadata;
 
 export const dryBalanceHelp = {

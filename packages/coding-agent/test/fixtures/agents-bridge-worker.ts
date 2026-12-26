@@ -21,6 +21,7 @@ import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { attachIrcWakeTurnMonitor } from "../../src/task/executor";
+import { getWorkspaceLifecycleService } from "../../src/task/workspace-lifecycle";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
 import { PeerAgentSession } from "../../src/thread/peer-agent-session";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "../../src/thread/protocol";
@@ -28,6 +29,7 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { workspaceLifecycleThreadService } from "../../src/thread/services/workspace-lifecycle";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -103,6 +105,11 @@ export interface AgentsProbe {
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
 	received(id: string): Promise<string[]>;
+	/**
+	 * Register a keep-alive workspace lease for `id` (directories under `dir`) from this worker, as a nested isolated
+	 * task does; needs main to bridge workspace leases. Resolves its generation.
+	 */
+	registerLease(id: string, dir: string): Promise<string>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -195,6 +202,19 @@ const probe: AgentsProbe = {
 		});
 	},
 	received: async id => receivedBodies.get(id) ?? [],
+	registerLease: async (id, dir) =>
+		getWorkspaceLifecycleService().register(
+			{
+				agentId: id,
+				keepAlive: true,
+				repoRoot: dir,
+				workspaceDir: dir,
+				baseDir: dir,
+				backend: "fixture",
+				baseline: { commit: "base", source: "working-tree", nested: "source-working-copy" },
+			},
+			async () => {},
+		),
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();
@@ -337,7 +357,13 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, probeService];
+/** Booted only when main bridges workspace leases too (`worker-teardown-main.ts`); the other tests do not. */
+const workspaceService: ThreadService = {
+	...workspaceLifecycleThreadService,
+	boot: (globals, link) => (globals === undefined ? undefined : workspaceLifecycleThreadService.boot?.(globals, link)),
+};
+
+const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, workspaceService, probeService];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (

@@ -20,7 +20,7 @@ import { writeFileAtomically } from "../utils/atomic-file";
 import type * as DebugSignal from "./debug-signal";
 
 /** Actions a live process runs on SIGUSR2. */
-export const DEBUG_ACTIONS = ["profile", "report", "memory"] as const;
+export const DEBUG_ACTIONS = ["profile", "report", "memory", "heap"] as const;
 
 /** One of {@link DEBUG_ACTIONS}. */
 export type DebugAction = (typeof DEBUG_ACTIONS)[number];

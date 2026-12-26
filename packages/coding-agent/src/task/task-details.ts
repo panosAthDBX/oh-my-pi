@@ -100,6 +100,8 @@ export interface TaskItem {
 	isolated?: boolean;
 	/** Delivery of this background spawn's result; overrides the call's {@link TaskParams.wake}. */
 	wake?: "each" | "all";
+	/** Commit-ish the isolated worktree starts from (implies `isolated`). */
+	baseline?: string;
 }
 
 /**
@@ -140,6 +142,8 @@ export interface TaskParams {
 	 * briefly for the others and delivers them in batches. Per-item `wake` overrides it.
 	 */
 	wake?: "each" | "all";
+	/** Commit-ish the isolated worktree starts from (flat form; per-item in batch form). */
+	baseline?: string;
 }
 
 /**

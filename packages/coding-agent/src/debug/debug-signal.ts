@@ -8,6 +8,9 @@
  * - `report`: the `/debug` dump bundle for this process's main session, with
  *   every agent's state, latest provider request and raw SSE capture.
  * - `memory`: post-GC memory counters as JSON, plus the `/debug` memory bundle.
+ * - `heap`: a V8-format heap snapshot of the main thread (Chrome DevTools reads it).
+ *   It holds raw memory contents, credentials included, so it is written owner-only
+ *   and never added to a bundle.
  *
  * Actions need the main event loop: a wedged main thread never answers.
  */
@@ -226,8 +229,32 @@ async function runMemory(_request: DebugRequest, reportsDir: string): Promise<De
 	};
 }
 
+async function runHeap(_request: DebugRequest, reportsDir: string): Promise<DebugActionOutput> {
+	Bun.gc(true);
+	// ArrayBuffer encoding skips building a JS string as large as the snapshot.
+	const snapshot = Bun.generateHeapSnapshot("v8", "arraybuffer");
+	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const file = path.join(reportsDir, `omp-heap-${process.pid}-${stamp}.heapsnapshot`);
+	await fs.mkdir(reportsDir, { recursive: true });
+	// `wx`: a mode only applies on creation, so never write into a file (or symlink) that already exists.
+	const handle = await fs.open(file, "wx", 0o600);
+	try {
+		await handle.writeFile(new Uint8Array(snapshot));
+	} catch (error) {
+		await handle.close();
+		await fs.rm(file, { force: true });
+		throw error;
+	}
+	await handle.close();
+	return {
+		path: file,
+		summary: `V8 heap snapshot ${formatBytes(snapshot.byteLength)}; it contains raw memory (credentials included): keep it local, never share it`,
+	};
+}
+
 const DEBUG_ACTION_RUNNERS: Readonly<Record<DebugAction, DebugActionRunner>> = {
 	profile: runProfile,
 	report: runReport,
 	memory: runMemory,
+	heap: runHeap,
 };

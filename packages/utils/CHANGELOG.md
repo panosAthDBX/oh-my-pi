@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `launchDotenvNames` and `exportLaunchDotenvNames` to keep project-defined Supermemory settings untrusted across directory changes and restarts ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

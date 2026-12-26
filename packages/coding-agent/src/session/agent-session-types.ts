@@ -335,6 +335,8 @@ export interface AgentSessionConfig {
 	memoryAgentDir?: string;
 	/** Recursion depth used to suppress live backend replacement in subagents. */
 	memoryTaskDepth?: number;
+	/** Effective scope of the Supermemory state this child will alias, before backend startup. */
+	parentSupermemoryScope?: string;
 	/** Creates built-in memory tools for the current backend. */
 	createMemoryTools?: () => Promise<AgentTool[]>;
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */

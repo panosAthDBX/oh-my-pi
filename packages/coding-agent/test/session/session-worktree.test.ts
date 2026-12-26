@@ -24,7 +24,14 @@ import {
 	type SessionWorktreeState,
 	type WorktreeExitPolicy,
 } from "../../src/session/session-worktree";
+import {
+	getWorkspaceLifecycleHost,
+	getWorkspaceLifecycleService,
+	WORKSPACE_LEASE_FILE,
+	type WorkspaceLease,
+} from "../../src/task/workspace-lifecycle";
 import type { SessionWorktree } from "../../src/worktree/backend";
+import { gitWorktree } from "../../src/worktree/git";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 const clean: SessionWorktreeState = { dirty: false, moved: false, offBranch: false };
@@ -313,6 +320,139 @@ describe("session worktree helpers (real git and ovnfs checkouts)", () => {
 		expect(messages).toHaveLength(1);
 		expect(messages[0]).toContain("changed while the session was closing");
 		expect(await Bun.file(path.join(wt.path, lateFile)).text()).toBe("written during teardown\n");
+		const record = path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path), WORKSPACE_LEASE_FILE);
+		expect(await Bun.file(record).json()).toMatchObject({
+			state: "held",
+			holdReason: "it changed while the session was closing",
+		});
+	});
+
+	it("keeps upstream's error and records a durable hold when inspecting the worktree fails at removal", async () => {
+		const wt = await create();
+		const exitPlan = await plan([wt], "force");
+		vi.spyOn(gitWorktree, "inspect").mockRejectedValue(new Error("worktree inspect failed"));
+		expect(await removeExitWorktrees(exitPlan)).toEqual(["worktree inspect failed"]);
+		expect(await exists(wt.path)).toBe(true);
+		const record = path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path), WORKSPACE_LEASE_FILE);
+		expect(await Bun.file(record).json()).toMatchObject({ state: "held", holdReason: "worktree inspect failed" });
+		expect(await exists(path.join(wt.path, WORKSPACE_LEASE_FILE))).toBe(false);
+	});
+
+	/** Asserts `wt` was kept with `hold`, recorded as a held lease in the source repo's git dir, never inside `wt`. */
+	async function expectHeld(messages: string[], wt: SessionWorktree, hold: string): Promise<void> {
+		const record = path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path), WORKSPACE_LEASE_FILE);
+		expect(messages).toContain(
+			`Kept worktree ${shortenPath(wt.path)}: workspace release held: ${hold} (recorded in ${shortenPath(record)}).`,
+		);
+		expect(await Bun.file(record).json()).toMatchObject({
+			agentId: `session-worktree:${wt.branch}`,
+			state: "held",
+			holdReason: hold,
+			workspaceDir: wt.path,
+		});
+		expect(await exists(path.join(wt.path, WORKSPACE_LEASE_FILE))).toBe(false);
+		expect(await exists(wt.path)).toBe(true);
+	}
+
+	it.each(["hold", "throw", "pass", "written-during-gate"] as const)(
+		"force removal runs workspace release gates first (%s)",
+		async verdict => {
+			const wt = await create();
+			await Bun.write(path.join(wt.path, "dirty.txt"), "unpreserved\n");
+			const seen: Array<{ lease: WorkspaceLease; trigger: string; reason: string; present: boolean }> = [];
+			const unregister = getWorkspaceLifecycleHost().registerReleaseGate(async (lease, ctx) => {
+				seen.push({ lease, ...ctx, present: await exists(path.join(lease.workspaceDir, "dirty.txt")) });
+				if (verdict === "hold") return { ok: false, hold: "preservation unverified" };
+				if (verdict === "throw") throw new Error("archive write failed");
+				if (verdict === "written-during-gate") await Bun.write(path.join(wt.path, "late.txt"), "unpreserved\n");
+				return { ok: true };
+			});
+			try {
+				const messages = await removeExitWorktrees(await plan([wt], "force"));
+				expect(seen).toHaveLength(1);
+				expect(seen[0]).toMatchObject({
+					trigger: "lifecycle",
+					reason: "worktree.onExit=force",
+					present: true,
+					lease: { workspaceDir: wt.path, repoRoot: repo, baseline: { commit: wt.baseCommit } },
+				});
+				if (verdict === "hold") {
+					await expectHeld(messages, wt, "preservation unverified");
+					expect(await Bun.file(path.join(wt.path, "dirty.txt")).text()).toBe("unpreserved\n");
+					expect(branchSha(repo, branch)).toBe(wt.baseCommit);
+				} else if (verdict === "throw") {
+					await expectHeld(messages, wt, "release gate failed: archive write failed");
+				} else if (verdict === "written-during-gate") {
+					await expectHeld(messages, wt, "it changed while its release gates ran");
+					expect(await Bun.file(path.join(wt.path, "late.txt")).text()).toBe("unpreserved\n");
+				} else {
+					expect(messages).toEqual([]);
+					expect(await exists(wt.path)).toBe(false);
+					expect(await exists(path.join(repo, ".git", "omp-session-worktrees"))).toBe(false);
+				}
+			} finally {
+				unregister();
+			}
+		},
+	);
+
+	it("keeps every worktree once a release gate outlasts the exit's workspace release bound", async () => {
+		const older = await create();
+		const newer = await create({ name: "wt/test-session-2" });
+		const controller = new AbortController();
+		// Keep setup speed out of the assertion: abort only after the first hung gate starts.
+		const bound = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => controller.signal);
+		let started = 0;
+		const unregister = getWorkspaceLifecycleHost().registerReleaseGate(() => {
+			started++;
+			queueMicrotask(() => controller.abort());
+			return Promise.withResolvers<never>().promise;
+		});
+		try {
+			const messages = await removeExitWorktrees(await plan([older, newer], "force"));
+			expect(messages).toHaveLength(2);
+			await expectHeld(messages, newer, "release gates did not finish within 60s");
+			await expectHeld(messages, older, "release gates did not finish within 60s");
+			// One bound for the whole exit: the second worktree is kept without starting another gate.
+			expect(bound).toHaveBeenCalledTimes(1);
+			expect(bound).toHaveBeenCalledWith(60_000);
+			expect(started).toBe(1);
+		} finally {
+			unregister();
+		}
+	});
+
+	it("keeps a worktree while an isolated task workspace forked from it is unreleased", async () => {
+		const wt = await create();
+		const service = getWorkspaceLifecycleService();
+		const baseDir = path.join(root, "task-slot");
+		await fs.mkdir(baseDir);
+		const agentId = `Forked-${path.basename(root)}`;
+		const generation = service.register(
+			{
+				agentId,
+				baseDir,
+				workspaceDir: path.join(baseDir, "m"),
+				repoRoot: wt.path,
+				backend: "apfs",
+				keepAlive: true,
+				baseline: { commit: wt.baseCommit, source: "working-tree", nested: "source-working-copy" },
+			},
+			async () => {},
+		);
+		service.update(agentId, generation, { state: "held", holdReason: "capture failed" });
+		await service.whenSettled(agentId, generation);
+		const exitPlan = await plan([wt], "force");
+		const messages = await removeExitWorktrees(exitPlan);
+		expect(messages).toHaveLength(1);
+		await expectHeld(messages, wt, `isolated task workspace ${agentId} is held: capture failed`);
+		// Once that workspace is released, nothing depends on the worktree any more.
+		service.update(agentId, generation, { state: "released" });
+		expect(await removeExitWorktrees(exitPlan)).toEqual([]);
+		expect(await exists(wt.path)).toBe(false);
+		// The removed worktree's earlier hold goes with it: no record on disk, no held lease in memory.
+		expect(service.list().find(l => l.agentId === `session-worktree:${wt.branch}`)?.state).toBe("released");
+		expect(await exists(path.join(repo, ".git", "omp-session-worktrees", path.basename(wt.path)))).toBe(false);
 	});
 
 	it.each([

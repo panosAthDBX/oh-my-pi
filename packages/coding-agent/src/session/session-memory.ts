@@ -10,11 +10,18 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
+import {
+	isSupermemoryConfigured,
+	loadSupermemoryConfig,
+	resolveSupermemoryNamespace,
+	supermemoryScope,
+} from "../supermemory/config";
+import type { SupermemorySessionState } from "../supermemory/state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
 /** Id prefixes of the memory backends' own settings; their live edits reconfigure the active backend. */
-const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter."];
+const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter.", "supermemory."];
 
 let memorySettings: Derived<Record<string, unknown>> | undefined;
 
@@ -34,6 +41,27 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 	return memorySettings;
 }
 
+/**
+ * What the session's memory prompt is drawn from: the backend and, for a configured Supermemory, the
+ * recall scope its persisted recall entries already record (server, account digest, namespace).
+ */
+function memoryPromptIdentity(
+	settings: Settings,
+	cwd: () => string,
+	parentScope?: string,
+	memoryEnabled = true,
+): string {
+	const backend = cfgMemoryBackend.get(settings);
+	if (backend !== "supermemory") return backend;
+	if (!memoryEnabled) return "supermemory:inert";
+	if (parentScope !== undefined) return parentScope;
+	// Workers without an alias cannot initialize Supermemory from their environment.
+	if (!Bun.isMainThread) return "supermemory:inert";
+	const config = loadSupermemoryConfig(settings);
+	if (!isSupermemoryConfigured(config)) return backend;
+	return supermemoryScope(config, resolveSupermemoryNamespace(cwd(), config));
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
 	agent: Agent;
@@ -50,9 +78,13 @@ export interface SessionMemoryHost {
 	setHindsightSessionState(state: HindsightSessionState | undefined): void;
 	getMnemopiSessionState(): MnemopiSessionState | undefined;
 	takeMnemopiSessionState(): MnemopiSessionState | undefined;
+	getSupermemorySessionState(): SupermemorySessionState | undefined;
+	setSupermemorySessionState(state: SupermemorySessionState | undefined): void;
 	/** Restores the base prompt captured before a memory promotion; the committed prompt sources stay. */
 	restoreBaseSystemPromptBeforeMemoryPromotion(prompt: string[]): void;
 	proposeHeadRefresh(): Promise<void>;
+	/** Folds the head now, warm prompt cache or not. */
+	forceHeadFold(): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 }
 
@@ -73,6 +105,7 @@ export class SessionMemory {
 	#observedSettings: Record<string, unknown> | undefined;
 	/** Dispatched setting changes still running, including backend hooks that run outside the transition queue. */
 	readonly #settingsChanges = new Set<Promise<void>>();
+	#promptIdentity: string;
 
 	constructor(
 		host: SessionMemoryHost,
@@ -81,6 +114,7 @@ export class SessionMemory {
 			memoryEnabled?: boolean;
 			memoryAgentDir?: string;
 			memoryTaskDepth?: number;
+			parentSupermemoryScope?: string;
 			createMemoryTools?: () => Promise<AgentTool[]>;
 		},
 	) {
@@ -88,6 +122,12 @@ export class SessionMemory {
 		this.#memoryAgentDir = options.memoryAgentDir;
 		this.#memoryTaskDepth = options.memoryTaskDepth ?? 0;
 		this.#createMemoryTools = options.createMemoryTools;
+		this.#promptIdentity = memoryPromptIdentity(
+			host.settings,
+			() => host.cwd(),
+			options.parentSupermemoryScope,
+			options.memoryEnabled,
+		);
 		if (this.#memoryAgentDir) this.#runtimeCwd = host.cwd();
 		// Subagents alias the parent's backend state and never replace it live.
 		if (options.memoryEnabled !== false && this.#memoryAgentDir && this.#memoryTaskDepth === 0) {
@@ -162,6 +202,11 @@ export class SessionMemory {
 		}
 	}
 
+	/** {@link memoryPromptIdentity} of the running backend; a head persisted under another is not restored. */
+	get promptIdentity(): string {
+		return this.#promptIdentity;
+	}
+
 	/** Current serialized backend transition, used by prompt and disposal drains. */
 	get transition(): Promise<void> {
 		return this.#memoryBackendTransition;
@@ -227,16 +272,25 @@ export class SessionMemory {
 		return true;
 	}
 
+	#resetSupermemoryConversationTrackingIfSupermemory(): boolean {
+		if (cfgMemoryBackend.get(this.#host.settings) !== "supermemory") return false;
+		const state = this.#host.getSupermemorySessionState();
+		if (!state?.automatic) return false;
+		state.resetConversationTracking();
+		return true;
+	}
+
 	/** Resets transcript-scoped memory counters and removes a promoted prompt. */
 	async resetContextForNewTranscript(): Promise<void> {
 		const hadPromotedMemoryPrompt = this.#baseSystemPromptBeforeMemoryPromotion !== undefined;
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight();
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();
+		const resetSupermemory = this.#resetSupermemoryConversationTrackingIfSupermemory();
 		if (hadPromotedMemoryPrompt) {
 			this.#host.restoreBaseSystemPromptBeforeMemoryPromotion(this.#baseSystemPromptBeforeMemoryPromotion!);
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
-		if (resetHindsight || resetMnemopi || hadPromotedMemoryPrompt) {
+		if (resetHindsight || resetMnemopi || resetSupermemory || hadPromotedMemoryPrompt) {
 			await this.#host.proposeHeadRefresh();
 		}
 	}
@@ -285,6 +339,12 @@ export class SessionMemory {
 			} catch (error) {
 				logger.warn("Memory lifecycle: Mnemopi dispose failed", { error: String(error) });
 			}
+		}
+
+		const supermemory = this.#host.getSupermemorySessionState();
+		if (supermemory) {
+			this.#host.setSupermemorySessionState(undefined);
+			await supermemory.dispose();
 		}
 	}
 
@@ -352,7 +412,12 @@ export class SessionMemory {
 			if (this.#host.isDisposed()) return;
 			await this.#refreshMemoryTools();
 			if (this.#host.isDisposed()) return;
-			await this.#host.proposeHeadRefresh();
+			// Another backend or Supermemory scope: the memory a warm head carries is no longer this session's,
+			// so it folds at once (and the next first-turn recall lands); other edits wait for a cold cache.
+			const identity = memoryPromptIdentity(this.#host.settings, () => cwd);
+			const moved = identity !== this.#promptIdentity;
+			this.#promptIdentity = identity;
+			await (moved ? this.#host.forceHeadFold() : this.#host.proposeHeadRefresh());
 		} catch (error) {
 			await this.#disposeMemoryBackendState(false);
 			if (!this.#host.isDisposed()) {

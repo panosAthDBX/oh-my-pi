@@ -266,6 +266,10 @@ export interface RemoteAgentSessionInit {
 	readonly agentRegistry?: AgentRegistryApi | null;
 	/** Hold the home worker alive for one awaited command; returns an idempotent release. */
 	readonly retainHome?: () => () => void;
+	/** Ends the home worker; {@link RemoteAgentSession.abandon} uses it to fail calls the home will never answer. */
+	readonly endHome?: (reason: string) => void;
+	/** Holds the workspace leases the home worker owns, dropping their holds on it; see {@link RemoteAgentSession.abandon}. */
+	readonly holdHomeLeases?: (reason: string) => Promise<void>;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -298,6 +302,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));
 	readonly #host: SessionHostClient | undefined;
 	readonly #retainHome: (() => () => void) | undefined;
+	readonly #endHome: ((reason: string) => void) | undefined;
+	readonly #holdHomeLeases: ((reason: string) => Promise<void>) | undefined;
 	/** Releases of the home-worker holds of commands in flight. */
 	readonly #holds = new Set<() => void>();
 	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
@@ -344,6 +350,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.agentId = init.agentId;
 		this.#host = init.host;
 		this.#retainHome = init.retainHome;
+		this.#endHome = init.endHome;
+		this.#holdHomeLeases = init.holdHomeLeases;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
 		this.#agentRegistry = init.agentRegistry ?? undefined;
@@ -977,6 +985,19 @@ export class RemoteAgentSession implements AgentViewSession {
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
+	}
+
+	/**
+	 * Teardown past every deadline: a home that never closed this session keeps the bridge's hold on its worker for
+	 * good (a wedged worker), so end that worker; a dispose (or any other call) it never answered then rejects
+	 * instead of keeping this process waiting on it, and every other session homed there ends with it. A home that
+	 * closed the session already let go of that hold, and the teardown deadline dropped its commands' holds, so its
+	 * worker is left running; only the workspace leases it still owns (a nested isolated task's, which settle only
+	 * through the unanswered teardown) are persisted held, so they stop holding it too.
+	 */
+	async abandon(reason: string): Promise<void> {
+		if (this.#closed === undefined) this.#endHome?.(reason);
+		else await this.#holdHomeLeases?.(reason);
 	}
 
 	#abandonHoldsOn(wait: AbortSignal): void {

@@ -3,10 +3,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { sanitizeDisplayLines, sanitizeDisplayWarnings, shortenPath } from "../utils/render-utils";
-import { $which, logger } from "@oh-my-pi/pi-utils";
+import { $which, logger, pathIsWithin, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { WORKSPACE_RELEASE_BOUND_MS } from "../registry/agent-lifecycle";
 import { cfgWorktreeCleanSource, type cfgWorktreeOnExit } from "../task/settings";
+import { getWorkspaceLifecycleService, WORKSPACE_LEASE_FILE, type WorkspaceLease } from "../task/workspace-lifecycle";
 import { formatIsolationBackend } from "../task/worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import { creationBackend, worktreeBackend, worktreeOrigin } from "../worktree/worktrees";
@@ -287,20 +289,130 @@ export async function planWorktreeExit(
 	return plan;
 }
 
+/** Lease fields describing session worktree `wt`: an untracked workspace that no task runner owns. */
+function sessionWorktreeLease(wt: SessionWorktree): Omit<WorkspaceLease, "generation" | "ownerPid" | "state"> {
+	return {
+		agentId: `session-worktree:${wt.branch}`,
+		keepAlive: false,
+		repoRoot: vcs.git(wt.sourceCwd)?.primaryRoot() ?? wt.sourceCwd,
+		workspaceDir: wt.path,
+		baseDir: wt.path,
+		backend: wt.ovnfs ? "ovnfs" : "git-worktree",
+		baseline: {
+			commit: wt.baseCommit,
+			source: wt.keptChanges ? "working-tree" : "explicit-commit",
+			nested: "source-working-copy",
+		},
+	};
+}
+
+/** Where an exit hold for `wt` is recorded: the source repository's git dir, never inside `wt`. */
+function exitHoldDir(wt: SessionWorktree): string | undefined {
+	const common = vcs.git(wt.sourceCwd)?.info().commonDir;
+	return common ? path.join(common, "omp-session-worktrees", path.basename(wt.path)) : undefined;
+}
+
+/**
+ * Persist an exit hold as a `held` workspace lease in {@link exitHoldDir}
+ * (`<common dir>/omp-session-worktrees/<name>/.omp-workspace-lease.json`), so the reason survives
+ * a restart. Returns the sidecar path once this hold's record is written.
+ */
+async function recordExitHold(wt: SessionWorktree, holdReason: string): Promise<string | undefined> {
+	const baseDir = exitHoldDir(wt);
+	if (!baseDir) return undefined;
+	const lease = { ...sessionWorktreeLease(wt), baseDir };
+	await fs.mkdir(lease.baseDir, { recursive: true });
+	const lifecycle = getWorkspaceLifecycleService();
+	const generation = lifecycle.register(lease, async () => {});
+	lifecycle.update(lease.agentId, generation, { state: "held", holdReason });
+	await lifecycle.whenSettled(lease.agentId, generation);
+	const sidecar = path.join(lease.baseDir, WORKSPACE_LEASE_FILE);
+	// A failed write is only logged by the lease store; an older record must not pass for this one.
+	const written = await Bun.file(sidecar)
+		.json()
+		.catch(() => undefined);
+	return written?.generation === generation ? sidecar : undefined;
+}
+
+/**
+ * Why the workspace lifecycle keeps `wt` at exit, under every `worktree.onExit` policy including `force`:
+ * an unreleased isolated task workspace forked from it still needs its git metadata, or a registered
+ * release gate did not preserve and verify it before `bound` (the workspace release bound, shared by every
+ * worktree of one exit; a gate still running then never leads to removal). Undefined when removal may proceed.
+ */
+async function exitRemovalHold(
+	wt: SessionWorktree,
+	present: boolean,
+	reason: string,
+	bound: AbortSignal,
+): Promise<string | undefined> {
+	const lifecycle = getWorkspaceLifecycleService();
+	const dependent = lifecycle
+		.list()
+		.find(lease => lease.state !== "released" && pathIsWithin(wt.path, lease.repoRoot));
+	if (dependent) {
+		const why = dependent.holdReason ? `: ${dependent.holdReason}` : "";
+		return `isolated task workspace ${dependent.agentId} is ${dependent.state}${why}`;
+	}
+	// A vanished worktree holds nothing a gate could preserve.
+	if (!present) return undefined;
+	const lease: WorkspaceLease = {
+		...sessionWorktreeLease(wt),
+		generation: Snowflake.next(),
+		ownerPid: process.pid,
+		state: "releasing",
+	};
+	try {
+		return await untilAborted(bound, () => lifecycle.runReleaseGates(lease, reason));
+	} catch {
+		// `runReleaseGates` reports gate failures as holds; only the bound rejects.
+		return `release gates did not finish within ${WORKSPACE_RELEASE_BOUND_MS / 1000}s`;
+	}
+}
+
 /**
  * Removes the planned worktrees in order, keeping any with an `approvedFingerprint`
- * that changed at all since removal was decided or approved. Returns one message
- * per kept or failed worktree, plus a resume note when the worktree holding the
- * process cwd is removed.
+ * that changed at all since removal was decided or approved, and any the workspace
+ * lifecycle holds (`force` included); a lifecycle hold is persisted (see
+ * {@link recordExitHold}). Returns one message per kept or failed worktree, plus a
+ * resume note when the worktree holding the process cwd is removed.
  */
 export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Promise<string[]> {
 	const messages: string[] = [];
+	const bound = AbortSignal.timeout(WORKSPACE_RELEASE_BOUND_MS);
+	/** Persist why `wt` stays; returns the message suffix naming the record, or saying there is none. */
+	const keep = async (wt: SessionWorktree, hold: string): Promise<string> => {
+		const recorded = await recordExitHold(wt, hold).catch((error: unknown) => {
+			logger.warn("session worktree hold not persisted", { path: wt.path, error: String(error) });
+			return undefined;
+		});
+		logger.warn("session worktree kept", { path: wt.path, hold, recorded });
+		return recorded ? ` (recorded in ${shortenPath(recorded)})` : " (hold not persisted)";
+	};
 	for (const { worktree, approvedFingerprint } of plan) {
 		try {
 			const { state, fingerprint, present } = await snapshotSessionWorktree(worktree);
 			// A vanished worktree holds nothing to lose; `state.moved` still guards the branch.
 			if (present && approvedFingerprint !== undefined && fingerprint !== approvedFingerprint) {
-				messages.push(`Kept worktree ${shortenPath(worktree.path)}: it changed while the session was closing.`);
+				const hold = "it changed while the session was closing";
+				await keep(worktree, hold);
+				messages.push(`Kept worktree ${shortenPath(worktree.path)}: ${hold}.`);
+				continue;
+			}
+			const reason = approvedFingerprint === undefined ? "worktree.onExit=force" : "worktree.onExit removal";
+			let hold: string | undefined;
+			try {
+				hold = await exitRemovalHold(worktree, present, reason, bound);
+			} catch (error) {
+				hold = `workspace lifecycle check failed: ${error instanceof Error ? error.message : String(error)}`;
+			}
+			// Gates preserved the worktree as it was; anything written since would be lost unpreserved.
+			if (!hold && present && (await snapshotSessionWorktree(worktree)).fingerprint !== fingerprint) {
+				hold = "it changed while its release gates ran";
+			}
+			if (hold) {
+				const where = await keep(worktree, hold);
+				messages.push(`Kept worktree ${shortenPath(worktree.path)}: workspace release held: ${hold}${where}.`);
 				continue;
 			}
 			// Git cannot open the source repo while our cwd is the deleted worktree.
@@ -308,6 +420,13 @@ export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Pr
 			const holdsCwd = !rel.startsWith("..") && !path.isAbsolute(rel);
 			if (holdsCwd) process.chdir(worktree.sourceCwd);
 			await removeSessionWorktree(worktree, state.moved);
+			// The worktree is gone: an earlier hold for it, in memory and on disk, no longer describes anything.
+			const lifecycle = getWorkspaceLifecycleService();
+			const agentId = sessionWorktreeLease(worktree).agentId;
+			const earlier = lifecycle.list().find(l => l.agentId === agentId && l.workspaceDir === worktree.path);
+			if (earlier) lifecycle.update(agentId, earlier.generation, { state: "released" });
+			const heldDir = exitHoldDir(worktree);
+			if (heldDir) await fs.rm(heldDir, { recursive: true, force: true });
 			if (holdsCwd) {
 				const commits = state.moved ? `; its commits are on branch ${worktree.branch}` : "";
 				messages.push(
@@ -315,7 +434,10 @@ export async function removeExitWorktrees(plan: readonly WorktreeExitPlan[]): Pr
 				);
 			}
 		} catch (err) {
-			messages.push(err instanceof Error ? err.message : String(err));
+			const message = err instanceof Error ? err.message : String(err);
+			// Upstream's message stays; a worktree still on disk also gets a durable record of why it stayed.
+			if (await fs.stat(worktree.path).catch(() => undefined)) await keep(worktree, message);
+			messages.push(message);
 		}
 	}
 	return messages;

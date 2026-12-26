@@ -17,6 +17,7 @@ import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
+import { cfgMemoryBackend } from "../memory-backend/settings";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -37,6 +38,7 @@ import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SupermemorySessionStateApi } from "../supermemory/state";
 import type { EventBus } from "../utils/event-bus";
 import {
 	agentSpotlightSettings,
@@ -131,6 +133,12 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/**
+	 * The Supermemory state of the root that owns the agent (its recorded `rootSessionId` is {@link root}), else
+	 * `undefined`: another root's memory is never substituted. Only a revival on a worker aliases it, crossing as
+	 * main's bridged state, because a worker never opens Supermemory itself.
+	 */
+	readonly parentSupermemorySessionState: SupermemorySessionStateApi | undefined;
 }
 
 /**
@@ -246,6 +254,10 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				parentSupermemorySessionState:
+					expectedRef.history?.rootSessionId === root.sessionManager.getSessionId()
+						? root.getSupermemorySessionState?.()
+						: undefined,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -455,6 +467,22 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;
+	// On main the revived agent opens its own tool-only state; a worker can only alias its owner's.
+	const parentSupermemorySessionState = Bun.isMainThread ? undefined : spec.parentSupermemorySessionState;
+	// The saved base prompt is separate from the committed head. Drop the generated Supermemory
+	// instructions from the base too when a worker cannot use that backend. Subagents never auto-recall,
+	// so this section is just the heading, intro and contiguous instruction bullets (also in older builds).
+	const systemPrompt =
+		!Bun.isMainThread &&
+		(!parentSupermemorySessionState || restrictToolNames || cfgMemoryBackend.get(subagentSettings) !== "supermemory")
+			? init.systemPrompt.flatMap(block => {
+					const withoutMemory = block.replace(
+						/^# Memory\n\nThis agent has long-term memory backed by Supermemory\.\n\n- [^\n]*(?:\n *- [^\n]*)*(?:\n\n)?/m,
+						"",
+					);
+					return withoutMemory === block || withoutMemory.trim() ? [withoutMemory] : [];
+				})
+			: init.systemPrompt;
 	// A subagent limited to no MCP server revives without one, as it spawned.
 	const mcpServers = init.mcpServers;
 	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
@@ -527,6 +555,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
+			parentSupermemorySessionState,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
 			toolNames: init.tools,
@@ -538,7 +567,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
-			systemPrompt: () => [...init.systemPrompt],
+			systemPrompt: () => [...systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,

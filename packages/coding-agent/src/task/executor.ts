@@ -26,6 +26,7 @@ import {
 	flattenLine,
 	isRecord,
 	logger,
+	materializeString,
 	popLoopPhase,
 	postmortem,
 	prompt,
@@ -120,6 +121,7 @@ import { hasConversationalHistory, SessionManager } from "../session/session-man
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
+import type { SupermemorySessionStateApi } from "../supermemory/state";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -733,6 +735,7 @@ export interface ExecutorOptions {
 	parentArtifactManager?: ArtifactManagerApi;
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
+	parentSupermemorySessionState?: SupermemorySessionStateApi;
 	/**
 	 * Parent agent's OpenTelemetry configuration. When defined, the subagent's
 	 * loop is started with the same tracer/hooks but its own agent identity
@@ -2269,9 +2272,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Hysteresis: let the tail grow to 2x the cap before trimming, so the
 	// 8KB slice copy runs once per ~8KB of output instead of on every token
 	// once the cap is reached. refreshRecentOutput() re-applies the exact cap.
+	// A JSC `slice` shares its source's storage: the kept tail of a multi-MB
+	// reply would pin the whole reply in every progress snapshot, including the
+	// task result's details for the parent's lifetime. Copy the kept code units.
 	const trimRecentOutputTail = () => {
 		if (recentOutputTail.length > RECENT_OUTPUT_TAIL_BYTES * 2) {
-			recentOutputTail = recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES);
+			recentOutputTail = materializeString(recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES));
 		}
 	};
 
@@ -6215,6 +6221,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					subagentEventBus: options.subagentEventBus,
 					parentHindsightSessionState: options.parentHindsightSessionState,
 					parentMnemopiSessionState: options.parentMnemopiSessionState,
+					parentSupermemorySessionState: options.parentSupermemorySessionState,
 					parentTaskPrefix: id,
 					asyncJobManager: options.asyncJobManager,
 					parentAgentId: options.parentAgentId,

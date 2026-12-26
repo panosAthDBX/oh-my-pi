@@ -2,6 +2,7 @@
 // task.maxConcurrency spawn semaphore. Param validation lives in task-schema.test.ts.
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -17,7 +18,9 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { cfgTaskAgentModelOverrides, cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { getWorkspaceLifecycleService } from "@oh-my-pi/pi-coding-agent/task/workspace-lifecycle";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -292,10 +295,54 @@ describe("task spawn routing", () => {
 		const job = await settle("Sandboxed", { isolated: true });
 		const delivered = `${job.resultText ?? ""}${job.errorText ?? ""}`;
 		expect(delivered).toContain("Sandboxed ran isolated and cannot be resumed or messaged");
-		expect(delivered).toContain("history://Sandboxed");
-		for (const stale of ["is now idle", "message it via", "removed"]) expect(delivered).not.toContain(stale);
+		expect(delivered).toContain("transcript unavailable");
+		for (const stale of ["history://Sandboxed", "is now idle", "message it via", "removed"]) {
+			expect(delivered).not.toContain(stale);
+		}
 		expect(job.status).toBe(retained ? "failed" : "completed");
 		if (retained) expect(delivered).toContain("Isolation workspace retained at /wt/sandboxed/m");
+	});
+
+	// A parked keepAlive isolated lane revives via `write agent://<id>` while
+	// its workspace lease is live; only a released/held workspace ends that.
+	it.each([
+		["parked", true],
+		["held", false],
+	] as const)("isolated follow-up hint with a %s lease is messageable: %p", async (leaseState, messageable) => {
+		using tempDir = TempDir.createSync("@omp-follow-up-");
+		const baseDir = tempDir.path();
+		const agentId = `Lane${leaseState}`;
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/repo-root" });
+		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async opts => {
+			const service = getWorkspaceLifecycleService();
+			const sessionFile = path.join(baseDir, "s.jsonl");
+			await Bun.write(sessionFile, '{"type":"session","version":3,"id":"fixture"}\n');
+			const generation = service.register(
+				{
+					agentId: opts.agentId,
+					keepAlive: true,
+					repoRoot: "/repo-root",
+					workspaceDir: baseDir,
+					baseDir,
+					backend: "worktree",
+					baseline: { commit: "HEAD", source: "working-tree", nested: "source-working-copy" },
+				},
+				async () => {},
+			);
+			service.update(opts.agentId, generation, { state: leaseState });
+			registerAgent(opts.agentId, {}, { session: null, sessionFile, status: "parked" });
+			return { ...makeResult(opts.agentId), isolated: true };
+		});
+		const { settle } = await setup({ "task.isolation.enabled": true, "task.isolation.apply": false });
+		const job = await settle(agentId, { isolated: true });
+		const delivered = `${job.resultText ?? ""}${job.errorText ?? ""}`;
+		if (messageable) {
+			expect(delivered).toContain(`message it via \`write agent://${agentId}\``);
+			expect(delivered).not.toContain("cannot be resumed");
+		} else {
+			expect(delivered).toContain(`${agentId} ran isolated and cannot be resumed or messaged`);
+			expect(delivered).not.toContain("message it via");
+		}
 	});
 
 	it.each([
